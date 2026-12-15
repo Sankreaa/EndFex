@@ -17,34 +17,25 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub fn title(self) -> &'static str {
+    pub fn title(self, lang: Lang) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Behavior => "Behavior",
-            Self::Downloads => "Downloads",
-            Self::System => "System & Tools",
+            Self::General => lang.tab_general(),
+            Self::Appearance => lang.tab_appearance(),
+            Self::Behavior => lang.tab_behavior(),
+            Self::Downloads => lang.tab_downloads(),
+            Self::System => lang.tab_system(),
         }
     }
 
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            Self::General => {
-                "Configure display language, default view mode, layout density, and panel visibility."
-            }
-            Self::Appearance => {
-                "Customize theme presets, accent colors, and visual styling across Endfex."
-            }
-            Self::Behavior => {
-                "Control file navigation shortcuts, Downloads grouping, and paste conflict handling."
-            }
-            Self::Downloads => {
-                "Manage automatic Downloads organization and custom extension routing rules."
-            }
-            Self::System => {
-                "View app version, Windows Explorer integration, elevation, and local caches."
-            }
-        }
+    pub fn subtitle(self, lang: Lang) -> &'static str {
+        let idx = match self {
+            Self::General => 0,
+            Self::Appearance => 1,
+            Self::Behavior => 2,
+            Self::Downloads => 3,
+            Self::System => 4,
+        };
+        lang.tab_subtitle(idx)
     }
 }
 
@@ -59,11 +50,15 @@ pub enum SettingsAction {
     SetShowPreview(bool),
     SetDownloadsGroupByDate(bool),
     SetVimMode(bool),
+    SetSingleClickOpen(bool),
+    SetConfirmDelete(bool),
     SetConflictMode(ConflictMode),
     SetAutoSortDownloads(bool),
     SortDownloadsNow,
     OpenDownloadRules,
     SetExplorerContextMenu(bool),
+    SetCloseToTray(bool),
+    SetWindowsStartup(bool),
     RestartAsAdmin,
     RebuildUsnIndex,
     ClearThumbCache,
@@ -86,6 +81,7 @@ pub fn show_settings_modal(
     config: &AppConfig,
     is_admin: bool,
     explorer_ctx_registered: bool,
+    startup_registered: bool,
     active_tab: &mut SettingsTab,
     search_query: &mut String,
 ) -> (bool, Option<SettingsAction>) {
@@ -155,8 +151,10 @@ pub fn show_settings_modal(
                     .inner_margin(Margin::symmetric(12, 14));
 
                 sidebar_frame.show(ui, |ui| {
-                    ui.set_width(sidebar_w - 24.0);
-                    ui.set_height(modal_h - 28.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.set_width(sidebar_w - 24.0);
+                        ui.set_height(modal_h - 28.0);
 
                     // Top Search Input
                     let search_frame = Frame::new()
@@ -174,7 +172,7 @@ pub fn show_settings_modal(
                             let had_query = !search_query.is_empty();
                             let te = egui::TextEdit::singleline(search_query)
                                 .hint_text(
-                                    RichText::new("Search settings...")
+                                    RichText::new(lang.search_settings_hint())
                                         .size(12.5)
                                         .color(theme.text_muted),
                                 )
@@ -201,13 +199,13 @@ pub fn show_settings_modal(
                     ui.add_space(16.0);
 
                     // Sidebar category groups
-                    sidebar_group_header(ui, theme, "OPTIONS");
+                    sidebar_group_header(ui, theme, lang.settings_group_options());
                     ui.add_space(4.0);
                     for (tab, glyph, label) in [
-                        (SettingsTab::General, SidebarGlyph::Sliders, "General"),
-                        (SettingsTab::Appearance, SidebarGlyph::Palette, "Appearance"),
-                        (SettingsTab::Behavior, SidebarGlyph::Compass, "Behavior"),
-                        (SettingsTab::Downloads, SidebarGlyph::Downloads, "Downloads"),
+                        (SettingsTab::General, SidebarGlyph::Sliders, lang.tab_general()),
+                        (SettingsTab::Appearance, SidebarGlyph::Palette, lang.tab_appearance()),
+                        (SettingsTab::Behavior, SidebarGlyph::Compass, lang.tab_behavior()),
+                        (SettingsTab::Downloads, SidebarGlyph::Downloads, lang.tab_downloads()),
                     ] {
                         if sidebar_nav_item(ui, theme, *active_tab == tab && search_query.trim().is_empty(), glyph, label) {
                             *active_tab = tab;
@@ -217,14 +215,14 @@ pub fn show_settings_modal(
                     }
 
                     ui.add_space(12.0);
-                    sidebar_group_header(ui, theme, "ADMIN & SYSTEM");
+                    sidebar_group_header(ui, theme, lang.settings_group_system());
                     ui.add_space(4.0);
                     if sidebar_nav_item(
                         ui,
                         theme,
                         *active_tab == SettingsTab::System && search_query.trim().is_empty(),
                         SidebarGlyph::Shield,
-                        "System & Tools",
+                        lang.tab_system(),
                     ) {
                         *active_tab = SettingsTab::System;
                         search_query.clear();
@@ -237,7 +235,7 @@ pub fn show_settings_modal(
                     ui.add_space(10.0);
 
                     let reset_btn = egui::Button::new(
-                        RichText::new("Reset all to default")
+                        RichText::new(lang.reset_defaults_label())
                             .size(12.5)
                             .color(theme.text_secondary),
                     )
@@ -248,6 +246,7 @@ pub fn show_settings_modal(
                     if ui.add(reset_btn).clicked() {
                         action = Some(SettingsAction::ResetDefaults);
                     }
+                    });
                 });
 
                 // Vertical divider between sidebar and main content
@@ -275,8 +274,10 @@ pub fn show_settings_modal(
                     });
 
                 right_frame.show(ui, |ui| {
-                    ui.set_width(content_w - 49.0);
-                    ui.set_height(modal_h - 34.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.set_width(content_w - 49.0);
+                        ui.set_height(modal_h - 34.0);
 
                     let query = search_query.trim().to_ascii_lowercase();
                     let searching = !query.is_empty();
@@ -284,9 +285,9 @@ pub fn show_settings_modal(
                     // Header row: Category Title + Close [X]
                     ui.horizontal(|ui| {
                         let title_str = if searching {
-                            "Search Results"
+                            lang.search_results_title()
                         } else {
-                            active_tab.title()
+                            active_tab.title(lang)
                         };
                         ui.label(
                             RichText::new(title_str)
@@ -295,18 +296,22 @@ pub fn show_settings_modal(
                                 .color(theme.text_primary),
                         );
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if close_icon_button(ui, theme).clicked() {
-                                keep_open = false;
-                            }
-                        });
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 28.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if close_icon_button(ui, theme).clicked() {
+                                    keep_open = false;
+                                }
+                            },
+                        );
                     });
 
                     ui.add_space(3.0);
                     let subtitle_str = if searching {
-                        format!("Showing settings matching \"{}\"", search_query.trim())
+                        lang.search_results_subtitle(search_query.trim())
                     } else {
-                        active_tab.subtitle().to_owned()
+                        active_tab.subtitle(lang).to_owned()
                     };
                     ui.label(
                         RichText::new(subtitle_str)
@@ -335,7 +340,7 @@ pub fn show_settings_modal(
                                     setting_row(
                                         ui,
                                         theme,
-                                        "Language",
+                                        lang.language_title(),
                                         "Change the display language across menus, sidebar, and tooltips.",
                                         210.0,
                                         |ui| {
@@ -661,6 +666,40 @@ pub fn show_settings_modal(
                                     );
                                 }
 
+                                if matches("single click open mouse ctrl") {
+                                    any_shown = true;
+                                    let mut val = config.single_click_open;
+                                    setting_row(
+                                        ui,
+                                        theme,
+                                        lang.single_click_title(),
+                                        lang.single_click_desc(),
+                                        56.0,
+                                        |ui| {
+                                            if toggle_switch(ui, theme, &mut val).changed() {
+                                                action = Some(SettingsAction::SetSingleClickOpen(val));
+                                            }
+                                        },
+                                    );
+                                }
+
+                                if matches("confirm delete trash recycle bin prompt") {
+                                    any_shown = true;
+                                    let mut val = config.confirm_delete;
+                                    setting_row(
+                                        ui,
+                                        theme,
+                                        lang.confirm_delete_setting_title(),
+                                        lang.confirm_delete_setting_desc(),
+                                        56.0,
+                                        |ui| {
+                                            if toggle_switch(ui, theme, &mut val).changed() {
+                                                action = Some(SettingsAction::SetConfirmDelete(val));
+                                            }
+                                        },
+                                    );
+                                }
+
                                 if matches("group downloads date today older folder view") {
                                     any_shown = true;
                                     let mut val = config.downloads_group_by_date;
@@ -770,6 +809,40 @@ pub fn show_settings_modal(
                                     );
                                 }
 
+                                if matches("close to system tray background minimize") {
+                                    any_shown = true;
+                                    let mut val = config.close_to_tray;
+                                    setting_row(
+                                        ui,
+                                        theme,
+                                        "Close to system tray",
+                                        "Keep Endfex running in the background when closing the main window.",
+                                        56.0,
+                                        |ui| {
+                                            if toggle_switch(ui, theme, &mut val).changed() {
+                                                action = Some(SettingsAction::SetCloseToTray(val));
+                                            }
+                                        },
+                                    );
+                                }
+
+                                if matches("launch on windows startup autostart boot") {
+                                    any_shown = true;
+                                    let mut val = startup_registered;
+                                    setting_row(
+                                        ui,
+                                        theme,
+                                        "Launch on Windows startup",
+                                        "Start Endfex automatically when signing in to Windows.",
+                                        56.0,
+                                        |ui| {
+                                            if toggle_switch(ui, theme, &mut val).changed() {
+                                                action = Some(SettingsAction::SetWindowsStartup(val));
+                                            }
+                                        },
+                                    );
+                                }
+
                                 if matches("explorer context menu windows right click open with endfex") {
                                     any_shown = true;
                                     let mut val = explorer_ctx_registered;
@@ -870,6 +943,7 @@ pub fn show_settings_modal(
                                 });
                             }
                         });
+                    });
                 });
             });
         });
@@ -1063,10 +1137,13 @@ fn setting_row(
                     .color(theme.text_muted),
             );
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.set_min_width(right_w);
-            add_control(ui);
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width().max(right_w), 38.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                add_control(ui);
+            },
+        );
     });
     ui.add_space(11.0);
     draw_hairline(ui, theme);

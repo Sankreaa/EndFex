@@ -243,6 +243,29 @@ pub fn set_explorer_context_registered(_enable: bool) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+pub fn is_startup_registered() -> bool {
+    win_reg::is_startup_registered()
+}
+
+#[cfg(not(windows))]
+pub fn is_startup_registered() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn set_startup_registered(enable: bool) -> io::Result<()> {
+    win_reg::set_startup_registered(enable)
+}
+
+#[cfg(not(windows))]
+pub fn set_startup_registered(_enable: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows startup registration is Windows-only",
+    ))
+}
+
+#[cfg(windows)]
 mod win_reg {
     use super::{NewTemplate, NewTemplateAction, kind_for_ext};
     use std::ffi::c_void;
@@ -288,6 +311,7 @@ mod win_reg {
             cb_data: u32,
         ) -> i32;
         fn RegDeleteTreeW(hkey: HKEY, sub_key: *const u16) -> i32;
+        fn RegDeleteValueW(hkey: HKEY, value_name: *const u16) -> i32;
         fn RegEnumKeyExW(
             hkey: HKEY,
             index: u32,
@@ -645,6 +669,43 @@ mod win_reg {
             set_sz(&cmd_k, None, &format!("\"{exe_str}\" {arg}"))?;
         }
         Ok(())
+    }
+
+    pub fn is_startup_registered() -> bool {
+        let Some(k) = open_key(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+        ) else {
+            return false;
+        };
+        let name = to_wide("Endfex");
+        let mut kind = 0u32;
+        let mut size = 0u32;
+        unsafe {
+            RegQueryValueExW(k.0, name.as_ptr(), null_mut(), &mut kind, null_mut(), &mut size)
+                == ERROR_SUCCESS
+        }
+    }
+
+    pub fn set_startup_registered(enable: bool) -> std::io::Result<()> {
+        let sub = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        if enable {
+            let exe = std::env::current_exe()?;
+            let k = create_key(HKEY_CURRENT_USER, sub)?;
+            set_sz(&k, Some("Endfex"), &format!("\"{}\"", exe.to_string_lossy()))
+        } else {
+            let wide = to_wide(sub);
+            let mut handle: HKEY = null_mut();
+            let rc = unsafe {
+                RegOpenKeyExW(HKEY_CURRENT_USER, wide.as_ptr(), 0, KEY_WRITE, &mut handle)
+            };
+            if rc == ERROR_SUCCESS && !handle.is_null() {
+                let k = RegKey(handle);
+                let name = to_wide("Endfex");
+                unsafe { RegDeleteValueW(k.0, name.as_ptr()) };
+            }
+            Ok(())
+        }
     }
 }
 

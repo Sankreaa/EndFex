@@ -9,6 +9,71 @@ use std::path::{Path, PathBuf};
 pub enum TreeMillerAction {
     SelectEntry(usize),
     OpenPath(PathBuf, bool),
+    OpenInNewTab(PathBuf),
+    OpenTerminal(PathBuf),
+    CopyPath(PathBuf),
+    Properties(PathBuf),
+    Delete(PathBuf),
+}
+
+fn cache_tree_children(
+    tree_cache: &mut BTreeMap<PathBuf, Vec<FileEntry>>,
+    expanded_dirs: &BTreeSet<PathBuf>,
+    path: PathBuf,
+    children: Vec<FileEntry>,
+) {
+    if tree_cache.len() >= 32 {
+        let evict_key = tree_cache
+            .keys()
+            .find(|k| !expanded_dirs.contains(*k))
+            .cloned()
+            .or_else(|| tree_cache.keys().next().cloned());
+        if let Some(k) = evict_key {
+            tree_cache.remove(&k);
+        }
+    }
+    tree_cache.insert(path, children);
+}
+
+fn tree_miller_context_menu(
+    resp: &egui::Response,
+    lang: Lang,
+    entry: &FileEntry,
+    action: &mut Option<TreeMillerAction>,
+) {
+    resp.context_menu(|ui| {
+        if ui.button(lang.open()).clicked() {
+            *action = Some(TreeMillerAction::OpenPath(entry.path.clone(), entry.is_dir));
+            ui.close();
+        }
+        if entry.is_dir && ui.button(lang.open_in_new_tab()).clicked() {
+            *action = Some(TreeMillerAction::OpenInNewTab(entry.path.clone()));
+            ui.close();
+        }
+        let term_dir = if entry.is_dir {
+            entry.path.clone()
+        } else {
+            entry.path.parent().unwrap_or(&entry.path).to_path_buf()
+        };
+        if ui.button(lang.open_in_terminal()).clicked() {
+            *action = Some(TreeMillerAction::OpenTerminal(term_dir));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(lang.copy_path()).clicked() {
+            *action = Some(TreeMillerAction::CopyPath(entry.path.clone()));
+            ui.close();
+        }
+        if ui.button(lang.properties_label()).clicked() {
+            *action = Some(TreeMillerAction::Properties(entry.path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(lang.delete_ctx()).clicked() {
+            *action = Some(TreeMillerAction::Delete(entry.path.clone()));
+            ui.close();
+        }
+    });
 }
 
 /// Renders an expandable folder tree inside the central view.
@@ -26,6 +91,7 @@ pub fn show_tree_view(
     show_hidden: bool,
 ) -> Option<TreeMillerAction> {
     let mut action = None;
+    let mut to_expand: Option<PathBuf> = None;
     egui::ScrollArea::vertical()
         .id_salt("tree_view_scroll")
         .auto_shrink([false, false])
@@ -43,12 +109,19 @@ pub fn show_tree_view(
                     0,
                     expanded_dirs,
                     tree_cache,
-                    sort,
+                    &mut to_expand,
                     show_hidden,
                     &mut action,
                 );
             }
         });
+    if let Some(dir) = to_expand
+        && !tree_cache.contains_key(&dir)
+        && let Ok(mut children) = scan_directory(&dir, lang)
+    {
+        sort_entries(&mut children, sort);
+        cache_tree_children(tree_cache, expanded_dirs, dir, children);
+    }
     action
 }
 
@@ -62,8 +135,8 @@ fn draw_tree_node(
     selected: bool,
     depth: usize,
     expanded_dirs: &mut BTreeSet<PathBuf>,
-    tree_cache: &mut BTreeMap<PathBuf, Vec<FileEntry>>,
-    sort: SortState,
+    tree_cache: &BTreeMap<PathBuf, Vec<FileEntry>>,
+    to_expand: &mut Option<PathBuf>,
     show_hidden: bool,
     action: &mut Option<TreeMillerAction>,
 ) {
@@ -149,12 +222,7 @@ fn draw_tree_node(
                 expanded_dirs.remove(&entry.path);
             } else {
                 expanded_dirs.insert(entry.path.clone());
-                if !tree_cache.contains_key(&entry.path)
-                    && let Ok(mut children) = scan_directory(&entry.path, lang)
-                {
-                    sort_entries(&mut children, sort);
-                    tree_cache.insert(entry.path.clone(), children);
-                }
+                *to_expand = Some(entry.path.clone());
             }
         }
         if let Some(i) = root_idx {
@@ -164,11 +232,12 @@ fn draw_tree_node(
     if resp.double_clicked() {
         *action = Some(TreeMillerAction::OpenPath(entry.path.clone(), entry.is_dir));
     }
+    tree_miller_context_menu(&resp, lang, entry, action);
 
     if is_expanded
-        && let Some(children) = tree_cache.get(&entry.path).cloned()
+        && let Some(children) = tree_cache.get(&entry.path)
     {
-        for child in &children {
+        for child in children {
             if !show_hidden && child.is_hidden {
                 continue;
             }
@@ -182,7 +251,7 @@ fn draw_tree_node(
                 depth + 1,
                 expanded_dirs,
                 tree_cache,
-                sort,
+                to_expand,
                 show_hidden,
                 action,
             );
@@ -206,17 +275,19 @@ pub fn show_miller_view(
 ) -> Option<TreeMillerAction> {
     let mut action = None;
     let total_w = ui.available_width();
-    let col_w = ((total_w - 20.0) / 3.0).max(120.0);
-    let col_h = ui.available_height();
+    let gap = 8.0;
+    let col_w = ((total_w - gap * 2.0 - 4.0) / 3.0).max(120.0);
+    let col_h = (ui.available_height() - 4.0).max(100.0);
 
     // Ensure parent & selected child are cached once
     let parent_dir = current_path.parent().map(Path::to_path_buf);
+    let empty_expanded = BTreeSet::new();
     if let Some(p) = &parent_dir
         && !tree_cache.contains_key(p)
         && let Ok(mut list) = scan_directory(p, lang)
     {
         sort_entries(&mut list, sort);
-        tree_cache.insert(p.clone(), list);
+        cache_tree_children(tree_cache, &empty_expanded, p.clone(), list);
     }
 
     let selected_entry = primary_idx.and_then(|i| entries.get(i));
@@ -226,11 +297,11 @@ pub fn show_miller_view(
         && let Ok(mut list) = scan_directory(&sel.path, lang)
     {
         sort_entries(&mut list, sort);
-        tree_cache.insert(sel.path.clone(), list);
+        cache_tree_children(tree_cache, &empty_expanded, sel.path.clone(), list);
     }
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
 
         // Column 1: Parent directory
         miller_column_frame(ui, theme, col_w, col_h, "miller_col_1", |ui| {
@@ -244,10 +315,14 @@ pub fn show_miller_view(
                         let resp = miller_row(ui, theme, item, active);
                         if resp.clicked() && item.is_dir {
                             action = Some(TreeMillerAction::OpenPath(item.path.clone(), true));
+                        } else if resp.double_clicked() {
+                            action = Some(TreeMillerAction::OpenPath(item.path.clone(), item.is_dir));
                         }
+                        tree_miller_context_menu(&resp, lang, item, &mut action);
                     }
                 }
             } else {
+                ui.add_space(12.0);
                 ui.label(RichText::new("Root").color(theme.text_muted));
             }
         });
@@ -264,6 +339,7 @@ pub fn show_miller_view(
                 if resp.double_clicked() {
                     action = Some(TreeMillerAction::OpenPath(item.path.clone(), item.is_dir));
                 }
+                tree_miller_context_menu(&resp, lang, item, &mut action);
             }
         });
 
@@ -283,11 +359,17 @@ pub fn show_miller_view(
                                     child.is_dir,
                                 ));
                             }
+                            tree_miller_context_menu(&resp, lang, child, &mut action);
                         }
                     }
                 } else {
                     ui.add_space(12.0);
-                    ui.label(RichText::new(&sel.name).strong().size(14.0));
+                    ui.label(
+                        RichText::new(&sel.name)
+                            .strong()
+                            .size(14.0)
+                            .color(theme.text_primary),
+                    );
                     ui.add_space(6.0);
                     ui.label(RichText::new(sel.kind.label(lang)).color(theme.text_secondary));
                     ui.label(RichText::new(&sel.size_label).color(theme.text_secondary));
@@ -311,18 +393,27 @@ fn miller_column_frame(
     salt: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::Frame::new()
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(4))
-        .show(ui, |ui| {
-            ui.set_width(w - 10.0);
-            ui.set_height(h - 10.0);
-            egui::ScrollArea::vertical()
-                .id_salt(salt)
-                .auto_shrink([false, false])
-                .show(ui, add_contents);
-        });
+    ui.allocate_ui_with_layout(
+        Vec2::new(w, h),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::Frame::new()
+                .stroke(Stroke::new(1.0, theme.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width((w - 14.0).max(80.0));
+                    ui.set_height((h - 14.0).max(60.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt(salt)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            add_contents(ui);
+                        });
+                });
+        },
+    );
 }
 
 fn miller_row(

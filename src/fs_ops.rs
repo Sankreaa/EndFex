@@ -526,11 +526,8 @@ pub fn read_file_properties(path: &Path) -> io::Result<FileProperties> {
     Ok(FileProperties {
         path: path.to_path_buf(),
         is_dir: meta.is_dir(),
-        size_bytes: if meta.is_dir() {
-            compute_folder_size_recursive(path)
-        } else {
-            meta.len()
-        },
+        // Computed asynchronously via worker + folder_size_cache so opening Properties never stalls UI.
+        size_bytes: if meta.is_dir() { 0 } else { meta.len() },
         created: meta.created().ok(),
         modified: meta.modified().ok(),
         accessed: meta.accessed().ok(),

@@ -20,7 +20,8 @@ use crate::ole_drag::{
 };
 use crate::shell_new::{
     NewTemplate, builtin_templates, create_from_template, create_windows_shortcut,
-    discover_templates, is_explorer_context_registered, set_explorer_context_registered,
+    discover_templates, is_explorer_context_registered, is_startup_registered,
+    set_explorer_context_registered, set_startup_registered,
 };
 use crate::thumbnails::{ThumbnailLoader, clear_disk_thumb_cache};
 use crate::tray::{SystemTray, TrayEvent};
@@ -107,6 +108,10 @@ enum ModalDialog {
         selected: usize,
     },
     Properties(FileProperties),
+    ConfirmDelete {
+        paths: Vec<PathBuf>,
+        refresh_dir: PathBuf,
+    },
     SmartCleanup {
         dir: PathBuf,
         moves: Vec<(PathBuf, PathBuf)>,
@@ -277,6 +282,7 @@ pub struct ExplorerApp {
     inline_rename: Option<(PathBuf, String)>,
     inline_rename_just_opened: bool,
     pending_inline_rename: Option<PathBuf>,
+    pending_select_paths: Vec<PathBuf>,
     closed_tabs: Vec<PathBuf>,
     type_ahead_buf: String,
     type_ahead_at: Instant,
@@ -301,8 +307,10 @@ pub struct ExplorerApp {
     grid_cols: usize,
     global_index_mtime: Option<SystemTime>,
     explorer_ctx_registered: bool,
+    startup_registered: bool,
     is_admin: bool,
-    cjk_fonts_loaded: bool,
+    force_quit: bool,
+    loaded_cjk_lang: Option<Lang>,
     settings_tab: SettingsTab,
     settings_search: String,
     modal: Option<ModalDialog>,
@@ -425,6 +433,7 @@ impl ExplorerApp {
             inline_rename: None,
             inline_rename_just_opened: false,
             pending_inline_rename: None,
+            pending_select_paths: Vec::new(),
             closed_tabs: Vec::new(),
             type_ahead_buf: String::new(),
             type_ahead_at: Instant::now(),
@@ -449,8 +458,10 @@ impl ExplorerApp {
             grid_cols: 4,
             global_index_mtime: None,
             explorer_ctx_registered: is_explorer_context_registered(),
+            startup_registered: is_startup_registered(),
             is_admin: is_process_elevated(),
-            cjk_fonts_loaded: false,
+            force_quit: false,
+            loaded_cjk_lang: None,
             settings_tab: SettingsTab::General,
             settings_search: String::new(),
             modal: None,
@@ -516,18 +527,17 @@ impl ExplorerApp {
         }
         let conflicts = detect_conflicts(&filtered, &target_dir);
         if conflicts.is_empty() {
-            if !is_move {
-                let created: Vec<PathBuf> = filtered
-                    .iter()
-                    .filter_map(|s| {
-                        s.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| unique_destination(&target_dir, n))
-                    })
-                    .collect();
-                if !created.is_empty() {
-                    self.undo_stack.push(UndoAction::Copies { paths: created });
-                }
+            let expected: Vec<PathBuf> = filtered
+                .iter()
+                .filter_map(|s| {
+                    s.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| target_dir.join(n))
+                })
+                .collect();
+            self.pending_select_paths = expected.clone();
+            if !is_move && !expected.is_empty() {
+                self.undo_stack.push(UndoAction::Copies { paths: expected });
             }
             self.worker.send(WorkerCommand::Paste {
                 sources: filtered,
@@ -545,6 +555,14 @@ impl ExplorerApp {
                     });
                 }
                 ConflictMode::KeepBoth => {
+                    self.pending_select_paths = filtered
+                        .iter()
+                        .filter_map(|s| {
+                            s.file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| unique_destination(&target_dir, n))
+                        })
+                        .collect();
                     self.worker.send(WorkerCommand::PasteWithPolicy {
                         sources: filtered,
                         target_dir,
@@ -553,6 +571,10 @@ impl ExplorerApp {
                     });
                 }
                 ConflictMode::Overwrite => {
+                    self.pending_select_paths = filtered
+                        .iter()
+                        .filter_map(|s| s.file_name().map(|n| target_dir.join(n)))
+                        .collect();
                     self.worker.send(WorkerCommand::PasteWithPolicy {
                         sources: filtered,
                         target_dir,
@@ -1010,10 +1032,12 @@ impl ExplorerApp {
     }
 
     fn ensure_cjk_fonts_loaded(&mut self, ctx: &egui::Context) {
-        if self.cjk_fonts_loaded || !matches!(self.lang, Lang::Ja | Lang::Ko | Lang::Zh) {
+        if !matches!(self.lang, Lang::Ja | Lang::Ko | Lang::Zh)
+            || self.loaded_cjk_lang == Some(self.lang)
+        {
             return;
         }
-        self.cjk_fonts_loaded = true;
+        self.loaded_cjk_lang = Some(self.lang);
         #[cfg(windows)]
         {
             let mut fonts = egui::FontDefinitions::default();
@@ -1021,24 +1045,25 @@ impl ExplorerApp {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
                 .join("Fonts");
-            let candidates = [
-                ("jp_yugoth", "YuGothM.ttc"),
-                ("jp_meiryo", "meiryo.ttc"),
-                ("kr_malgun", "malgun.ttf"),
-                ("cn_msyh", "msyh.ttc"),
-            ];
-            for (name, file) in candidates {
+            let files: &[&str] = match self.lang {
+                Lang::Ja => &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"],
+                Lang::Ko => &["malgun.ttf", "gulim.ttc"],
+                Lang::Zh => &["msyh.ttc", "simsun.ttc"],
+                _ => &[],
+            };
+            for file in files {
                 let p = win_fonts.join(file);
                 if let Ok(bytes) = fs::read(&p) {
                     fonts
                         .font_data
-                        .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+                        .insert((*file).to_owned(), egui::FontData::from_owned(bytes).into());
                     if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                        fam.push(name.to_owned());
+                        fam.push((*file).to_owned());
                     }
                     if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                        fam.push(name.to_owned());
+                        fam.push((*file).to_owned());
                     }
+                    break;
                 }
             }
             ctx.set_fonts(fonts);
@@ -1104,7 +1129,10 @@ impl ExplorerApp {
         self.config.save();
         let cur = self.pane().current_path.clone();
         match relaunch_as_admin(Some(&cur)) {
-            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Ok(()) => {
+                self.force_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Err(e) => self.set_toast(format!("{e}")),
         }
     }
@@ -1209,8 +1237,58 @@ impl ExplorerApp {
 
     fn open_properties_for(&mut self, path: &Path) {
         match read_file_properties(path) {
-            Ok(props) => self.modal = Some(ModalDialog::Properties(props)),
+            Ok(mut props) => {
+                if props.is_dir {
+                    if let Some((sz, _)) = self.folder_size_cache.get(&props.path) {
+                        props.size_bytes = *sz;
+                    } else {
+                        let tab = self.pane();
+                        let dir = props
+                            .path
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| tab.current_path.clone());
+                        self.worker.send(WorkerCommand::ComputeFolderSizes {
+                            tab_id: tab.id,
+                            request_id: tab.scan_seq,
+                            dir,
+                            folders: vec![props.path.clone()],
+                        });
+                    }
+                }
+                self.modal = Some(ModalDialog::Properties(props));
+            }
             Err(e) => self.set_toast(format!("{e}")),
+        }
+    }
+
+    fn request_delete_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let refresh_dir = self.pane().current_path.clone();
+        if self.config.confirm_delete {
+            self.modal = Some(ModalDialog::ConfirmDelete { paths, refresh_dir });
+        } else {
+            self.worker.send(WorkerCommand::DeleteToTrash {
+                paths,
+                refresh_dir,
+            });
+        }
+    }
+
+    fn handle_tree_miller_action(&mut self, ctx: &egui::Context, act: TreeMillerAction) {
+        match act {
+            TreeMillerAction::SelectEntry(idx) => self.select_single(ctx, idx),
+            TreeMillerAction::OpenPath(p, is_dir) => self.open_item(p, is_dir),
+            TreeMillerAction::OpenInNewTab(p) => self.open_new_tab(p),
+            TreeMillerAction::OpenTerminal(p) => self.open_in_terminal(&p),
+            TreeMillerAction::CopyPath(p) => {
+                ctx.copy_text(p.to_string_lossy().into_owned());
+                self.set_toast(self.lang.path_copied_toast());
+            }
+            TreeMillerAction::Properties(p) => self.open_properties_for(&p),
+            TreeMillerAction::Delete(p) => self.request_delete_paths(vec![p]),
         }
     }
 
@@ -1330,6 +1408,7 @@ impl ExplorerApp {
                     result,
                 } => {
                     let pending_rename = self.pending_inline_rename.clone();
+                    let pending_select = std::mem::take(&mut self.pending_select_paths);
                     let Some(tab) = self.find_tab_by_id_mut(tab_id) else {
                         continue;
                     };
@@ -1386,6 +1465,21 @@ impl ExplorerApp {
                                 {
                                     self.inline_rename = Some((p_path, p_name));
                                     self.inline_rename_just_opened = true;
+                                }
+                            } else if !pending_select.is_empty() {
+                                let tab = self.find_tab_by_id_mut(tab_id).expect("checked");
+                                let mut matched_indices = Vec::new();
+                                for p in &pending_select {
+                                    if let Some(idx) = tab.entries.iter().position(|e| &e.path == p) {
+                                        matched_indices.push(idx);
+                                    }
+                                }
+                                if !matched_indices.is_empty() {
+                                    tab.selected_indices.clear();
+                                    for idx in matched_indices {
+                                        tab.selected_indices.insert(idx);
+                                    }
+                                    tab.primary_idx = tab.selected_indices.iter().next().copied();
                                 }
                             }
                             if let Some((_, ref scan_dir, _)) = folder_plan {
@@ -1481,6 +1575,13 @@ impl ExplorerApp {
                     }
                     for (folder_path, bytes) in &sizes {
                         self.folder_size_cache.insert(folder_path.clone(), (*bytes, now));
+                    }
+                    if let Some(ModalDialog::Properties(props)) = &mut self.modal
+                        && props.is_dir
+                    {
+                        if let Some((_, bytes)) = sizes.iter().find(|(p, _)| *p == props.path) {
+                            props.size_bytes = *bytes;
+                        }
                     }
                     let Some(tab) = self.find_tab_by_id_mut(tab_id) else {
                         continue;
@@ -1622,6 +1723,7 @@ impl ExplorerApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayEvent::ExitApp => {
+                    self.force_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -1979,12 +2081,7 @@ impl ExplorerApp {
 
         if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
             let paths = self.selected_paths_in_active_pane();
-            if !paths.is_empty() {
-                self.worker.send(WorkerCommand::DeleteToTrash {
-                    paths,
-                    refresh_dir: self.pane().current_path.clone(),
-                });
-            }
+            self.request_delete_paths(paths);
         }
 
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
@@ -2064,11 +2161,7 @@ impl ExplorerApp {
                     .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.set_width(470.0);
-                        let heading = if conflicts.len() == 1 {
-                            "Replace this file?".to_owned()
-                        } else {
-                            format!("Replace {} files?", conflicts.len())
-                        };
+                        let heading = self.lang.conflict_title(conflicts.len());
                         ui.label(
                             RichText::new(heading)
                                 .size(18.0)
@@ -2085,13 +2178,10 @@ impl ExplorerApp {
                             let src_dt = format_modified(c.src_modified, self.lang);
                             let dst_dt = format_modified(c.dst_modified, self.lang);
                             let tail = if src_sz == dst_sz && src_dt == dst_dt {
-                                format!(
-                                    " already exists in this folder. Both copies are {src_sz} and dated {src_dt}."
-                                )
+                                self.lang.conflict_same_desc(&src_sz, &src_dt)
                             } else {
-                                format!(
-                                    " already exists in this folder. Incoming is {src_sz} ({src_dt}); existing is {dst_sz} ({dst_dt})."
-                                )
+                                self.lang
+                                    .conflict_diff_desc(&src_sz, &src_dt, &dst_sz, &dst_dt)
                             };
                             let mut job = egui::text::LayoutJob::default();
                             job.append(
@@ -2115,10 +2205,7 @@ impl ExplorerApp {
                             ui.label(job);
                         } else {
                             ui.label(
-                                RichText::new(format!(
-                                    "{} items already exist in this folder:",
-                                    conflicts.len()
-                                ))
+                                RichText::new(self.lang.conflict_multi_desc(conflicts.len()))
                                 .size(13.5)
                                 .color(self.theme.text_secondary),
                             );
@@ -2151,10 +2238,13 @@ impl ExplorerApp {
                         };
 
                         let mut chosen: Option<ConflictPolicy> = None;
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 36.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let keep_btn = egui::Button::new(
-                                RichText::new("Keep both")
+                                RichText::new(self.lang.conflict_keep_both())
                                     .size(13.0)
                                     .strong()
                                     .color(primary_txt),
@@ -2167,7 +2257,7 @@ impl ExplorerApp {
                             }
 
                             let overwrite_btn = egui::Button::new(
-                                RichText::new("Overwrite")
+                                RichText::new(self.lang.conflict_overwrite())
                                     .size(13.0)
                                     .strong()
                                     .color(self.theme.text_primary),
@@ -2181,7 +2271,7 @@ impl ExplorerApp {
                             }
 
                             let newer_btn = egui::Button::new(
-                                RichText::new("If newer")
+                                RichText::new(self.lang.conflict_if_newer())
                                     .size(13.0)
                                     .strong()
                                     .color(self.theme.text_primary),
@@ -2193,7 +2283,7 @@ impl ExplorerApp {
                             }
 
                             let skip_btn = egui::Button::new(
-                                RichText::new("Skip")
+                                RichText::new(self.lang.conflict_skip())
                                     .size(13.0)
                                     .strong()
                                     .color(self.theme.text_primary),
@@ -2478,6 +2568,7 @@ impl ExplorerApp {
                     &self.config,
                     self.is_admin,
                     self.explorer_ctx_registered,
+                    self.startup_registered,
                     &mut self.settings_tab,
                     &mut self.settings_search,
                 );
@@ -2540,6 +2631,14 @@ impl ExplorerApp {
                             self.config.vim_mode = vim;
                             self.config.save();
                         }
+                        SettingsAction::SetSingleClickOpen(enabled) => {
+                            self.config.single_click_open = enabled;
+                            self.config.save();
+                        }
+                        SettingsAction::SetConfirmDelete(enabled) => {
+                            self.config.confirm_delete = enabled;
+                            self.config.save();
+                        }
                         SettingsAction::SetConflictMode(mode) => {
                             self.config.conflict_mode = mode;
                             self.config.save();
@@ -2578,6 +2677,16 @@ impl ExplorerApp {
                                         "Removed \"Open with Endfex\" from Explorer menu"
                                     });
                                 }
+                                Err(e) => self.set_toast(format!("{e}")),
+                            }
+                        }
+                        SettingsAction::SetCloseToTray(enable) => {
+                            self.config.close_to_tray = enable;
+                            self.config.save();
+                        }
+                        SettingsAction::SetWindowsStartup(enable) => {
+                            match set_startup_registered(enable) {
+                                Ok(()) => self.startup_registered = enable,
                                 Err(e) => self.set_toast(format!("{e}")),
                             }
                         }
@@ -3082,10 +3191,7 @@ impl ExplorerApp {
                                 }
                             });
                             if let Some(p) = to_trash {
-                                self.worker.send(WorkerCommand::DeleteToTrash {
-                                    paths: vec![p],
-                                    refresh_dir: self.pane().current_path.clone(),
-                                });
+                                self.request_delete_paths(vec![p]);
                                 keep_open = false;
                             }
                         }
@@ -3289,49 +3395,82 @@ impl ExplorerApp {
                     .path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Properties")
+                    .unwrap_or(self.lang.properties_title())
                     .to_owned();
-                egui::Window::new(title)
+                let card_frame = Frame::new()
+                    .fill(self.theme.bg_app)
+                    .stroke(Stroke::new(1.0, self.theme.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(22))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(70),
+                    });
+                egui::Window::new("file_properties_modal")
+                    .title_bar(false)
                     .collapsible(false)
                     .resizable(false)
+                    .frame(card_frame)
                     .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
-                        ui.set_min_width(340.0);
+                        ui.set_width(390.0);
+                        ui.label(
+                            RichText::new(title)
+                                .size(17.5)
+                                .strong()
+                                .color(self.theme.text_primary),
+                        );
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(props.path.to_string_lossy().as_ref())
                                 .size(11.5)
-                                .color(self.theme.text_secondary),
+                                .color(self.theme.text_muted),
                         );
+                        ui.add_space(10.0);
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label(self.lang.col_size());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(format!(
-                                    "{} ({} B)",
-                                    format_size(props.size_bytes, self.lang),
-                                    props.size_bytes
-                                ));
+                        ui.add_space(8.0);
+
+                        let size_text = if props.is_dir && props.size_bytes == 0 {
+                            self.lang.folder_size_computing().to_owned()
+                        } else {
+                            format!(
+                                "{} ({} B)",
+                                format_size(props.size_bytes, self.lang),
+                                props.size_bytes
+                            )
+                        };
+                        let rows = [
+                            (self.lang.col_size(), size_text),
+                            (self.lang.created_label(), format_modified(props.created, self.lang)),
+                            (self.lang.col_modified(), format_modified(props.modified, self.lang)),
+                            (self.lang.accessed_label(), format_modified(props.accessed, self.lang)),
+                        ];
+                        for (lbl, val) in rows {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(lbl)
+                                        .size(12.5)
+                                        .color(self.theme.text_secondary),
+                                );
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), 22.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(val)
+                                                .size(12.5)
+                                                .color(self.theme.text_primary),
+                                        );
+                                    },
+                                );
                             });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(self.lang.created_label());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(format_modified(props.created, self.lang));
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(self.lang.col_modified());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(format_modified(props.modified, self.lang));
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(self.lang.accessed_label());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(format_modified(props.accessed, self.lang));
-                            });
-                        });
+                            ui.add_space(4.0);
+                        }
+
                         if !props.is_dir {
+                            ui.add_space(4.0);
                             let mut ro = props.readonly;
                             if ui.checkbox(&mut ro, self.lang.readonly_label()).changed()
                                 && set_file_readonly(&props.path, ro).is_ok()
@@ -3339,12 +3478,116 @@ impl ExplorerApp {
                                 props.readonly = ro;
                             }
                         }
+
+                        ui.add_space(16.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 34.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                let close_btn = egui::Button::new(
+                                    RichText::new(self.lang.close_label())
+                                        .size(13.0)
+                                        .strong()
+                                        .color(self.theme.text_primary),
+                                )
+                                .fill(self.theme.bg_surface)
+                                .stroke(Stroke::new(1.0, self.theme.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(82.0, 32.0));
+                                if ui.add(close_btn).clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    keep_open = false;
+                                }
+                            },
+                        );
+                    });
+            }
+            ModalDialog::ConfirmDelete { paths, refresh_dir } => {
+                let card_frame = Frame::new()
+                    .fill(self.theme.bg_app)
+                    .stroke(Stroke::new(1.0, self.theme.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(22))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(70),
+                    });
+                egui::Window::new("confirm_delete_modal")
+                    .title_bar(false)
+                    .collapsible(false)
+                    .resizable(false)
+                    .frame(card_frame)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_width(410.0);
+                        let count = paths.len();
+                        let first_name = paths
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(self.lang.confirm_delete_title(count))
+                                .size(17.5)
+                                .strong()
+                                .color(self.theme.text_primary),
+                        );
                         ui.add_space(10.0);
-                        if ui.button(self.lang.close_label()).clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                        {
-                            keep_open = false;
-                        }
+                        ui.label(
+                            RichText::new(self.lang.confirm_delete_desc(&first_name, count))
+                                .size(13.0)
+                                .color(self.theme.text_secondary),
+                        );
+                        ui.add_space(18.0);
+                        let acc = self.theme.accent;
+                        let acc_luma =
+                            0.299 * acc.r() as f32 + 0.587 * acc.g() as f32 + 0.114 * acc.b() as f32;
+                        let primary_txt = if acc_luma > 165.0 {
+                            Color32::from_rgb(0x14, 0x16, 0x1c)
+                        } else {
+                            Color32::WHITE
+                        };
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 34.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let del_btn = egui::Button::new(
+                                    RichText::new(self.lang.delete_label())
+                                        .size(13.0)
+                                        .strong()
+                                        .color(primary_txt),
+                                )
+                                .fill(acc)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(88.0, 32.0));
+                                if ui.add(del_btn).clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    self.worker.send(WorkerCommand::DeleteToTrash {
+                                        paths: paths.clone(),
+                                        refresh_dir: refresh_dir.clone(),
+                                    });
+                                    keep_open = false;
+                                }
+
+                                let cancel_btn = egui::Button::new(
+                                    RichText::new(self.lang.cancel())
+                                        .size(13.0)
+                                        .color(self.theme.text_secondary),
+                                )
+                                .frame(false)
+                                .min_size(Vec2::new(64.0, 32.0));
+                                if ui.add(cancel_btn).clicked()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                {
+                                    keep_open = false;
+                                }
+                            },
+                        );
                     });
             }
             ModalDialog::Rename { .. }
@@ -3436,6 +3679,7 @@ impl ExplorerApp {
                                                 .file_name()
                                                 .map(|n| n.to_string_lossy().into_owned())
                                                 .unwrap_or_else(|| file_only.to_owned());
+                                            self.pending_select_paths = vec![target];
                                             self.set_toast(self.lang.created_toast(&created_name));
                                             let id = self.pane().id;
                                             self.request_scan_by_id(id);
@@ -3575,10 +3819,7 @@ impl ExplorerApp {
                 });
             }
             FileViewAction::ContextDelete(paths) => {
-                self.worker.send(WorkerCommand::DeleteToTrash {
-                    paths,
-                    refresh_dir: self.pane().current_path.clone(),
-                });
+                self.request_delete_paths(paths);
             }
             FileViewAction::ContextNewFolder => {
                 self.modal = Some(ModalDialog::NewFolder {
@@ -3736,6 +3977,13 @@ impl ExplorerApp {
 impl eframe::App for ExplorerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.config.close_to_tray
+            && !self.force_quit
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         let cur_win = ctx.content_rect().size();
         if cur_win.x >= 760.0
             && cur_win.y >= 480.0
@@ -3860,7 +4108,6 @@ impl eframe::App for ExplorerApp {
                         &mut tab.search_query,
                         &mut focus_search,
                         &mut self.internal_drag,
-                        self.is_admin,
                     );
                     (act, tab.id, tab.current_path.clone())
                 };
@@ -4038,12 +4285,7 @@ impl eframe::App for ExplorerApp {
                         }
                         CommandBarAction::Delete => {
                             let paths = self.selected_paths_in_active_pane();
-                            if !paths.is_empty() {
-                                self.worker.send(WorkerCommand::DeleteToTrash {
-                                    paths,
-                                    refresh_dir: self.pane().current_path.clone(),
-                                });
-                            }
+                            self.request_delete_paths(paths);
                         }
                         CommandBarAction::SetSort(col, asc) => {
                             let tab = self.pane_mut();
@@ -4484,10 +4726,7 @@ impl eframe::App for ExplorerApp {
                     tab.sort,
                     show_hidden,
                 ) {
-                    match act {
-                        TreeMillerAction::SelectEntry(idx) => self.select_single(&ctx, idx),
-                        TreeMillerAction::OpenPath(p, is_dir) => self.open_item(p, is_dir),
-                    }
+                    self.handle_tree_miller_action(&ctx, act);
                 }
             } else if view_mode == ViewMode::Miller {
                 let tab = match self.active_pane {
@@ -4508,10 +4747,7 @@ impl eframe::App for ExplorerApp {
                     tab.sort,
                     show_hidden,
                 ) {
-                    match act {
-                        TreeMillerAction::SelectEntry(idx) => self.select_single(&ctx, idx),
-                        TreeMillerAction::OpenPath(p, is_dir) => self.open_item(p, is_dir),
-                    }
+                    self.handle_tree_miller_action(&ctx, act);
                 }
             } else {
                 let mut needed_thumbs = Vec::new();
@@ -4524,135 +4760,149 @@ impl eframe::App for ExplorerApp {
                 let mut secondary_act = None;
                 let mut clicked_pane = None;
 
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     let p_stroke = if self.active_pane == ActivePane::Primary {
                         Stroke::new(1.0, self.theme.accent.linear_multiply(0.5))
                     } else {
                         Stroke::new(1.0, self.theme.border)
                     };
-                    Frame::new()
-                        .stroke(p_stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(4))
-                        .show(ui, |ui| {
-                            ui.set_width(pane_w - 8.0);
-                            ui.set_height(pane_h - 8.0);
-                            let tab = &mut self.tabs[self.active_tab];
-                            primary_act = show_file_view(
-                                ui,
-                                &self.theme,
-                                self.lang,
-                                view_mode,
-                                density,
-                                &mut self.col_widths,
-                                &tab.entries,
-                                &tab.visible_indices,
-                                &tab.selected_indices,
-                                &self.config.custom_pins,
-                                &self.config.file_tags,
-                                &self.config.folder_colors,
-                                tab.sort,
-                                tab.loading,
-                                tab.error_message.as_deref(),
-                                has_cb,
-                                tab.virtual_zip.is_some(),
-                                tab.group_by_date,
-                                &mut tab.collapsed_groups,
-                                &mut self.internal_drag,
-                                &mut self.marquee_start,
-                                &mut self.inline_rename,
-                                &mut self.inline_rename_just_opened,
-                                &self.new_templates,
-                                &self.thumb_textures,
-                                &self.thumb_requested,
-                                &mut needed_thumbs,
-                                &self.git_statuses,
-                                &mut self.grid_cols,
-                            );
-                            if let Some(sources) = self.internal_drag.as_ref()
-                                && self.active_pane == ActivePane::Secondary
-                                && ui.rect_contains_pointer(ui.max_rect())
-                                && ui.input(|i| i.pointer.any_released())
-                            {
-                                let target_dir = tab.current_path.clone();
-                                let srcs = sources.clone();
-                                self.internal_drag = None;
-                                primary_act = Some(FileViewAction::DropInto {
-                                    sources: srcs,
-                                    target_dir,
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(pane_w, pane_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            Frame::new()
+                                .stroke(p_stroke)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(4))
+                                .show(ui, |ui| {
+                                    ui.set_width(pane_w - 10.0);
+                                    ui.set_height(pane_h - 10.0);
+                                    let tab = &mut self.tabs[self.active_tab];
+                                    primary_act = show_file_view(
+                                        ui,
+                                        &self.theme,
+                                        self.lang,
+                                        view_mode,
+                                        density,
+                                        &mut self.col_widths,
+                                        &tab.entries,
+                                        &tab.visible_indices,
+                                        &tab.selected_indices,
+                                        &self.config.custom_pins,
+                                        &self.config.file_tags,
+                                        &self.config.folder_colors,
+                                        tab.sort,
+                                        tab.loading,
+                                        tab.error_message.as_deref(),
+                                        has_cb,
+                                        tab.virtual_zip.is_some(),
+                                        tab.group_by_date,
+                                        &mut tab.collapsed_groups,
+                                        &mut self.internal_drag,
+                                        &mut self.marquee_start,
+                                        &mut self.inline_rename,
+                                        &mut self.inline_rename_just_opened,
+                                        &self.new_templates,
+                                        &self.thumb_textures,
+                                        &self.thumb_requested,
+                                        &mut needed_thumbs,
+                                        &self.git_statuses,
+                                        self.config.single_click_open,
+                                        &mut self.grid_cols,
+                                    );
+                                    if let Some(sources) = self.internal_drag.as_ref()
+                                        && self.active_pane == ActivePane::Secondary
+                                        && ui.rect_contains_pointer(ui.max_rect())
+                                        && ui.input(|i| i.pointer.any_released())
+                                    {
+                                        let target_dir = tab.current_path.clone();
+                                        let srcs = sources.clone();
+                                        self.internal_drag = None;
+                                        primary_act = Some(FileViewAction::DropInto {
+                                            sources: srcs,
+                                            target_dir,
+                                        });
+                                    }
+                                    if ui.rect_contains_pointer(ui.max_rect())
+                                        && ui.input(|i| i.pointer.any_click())
+                                    {
+                                        clicked_pane = Some(ActivePane::Primary);
+                                    }
                                 });
-                            }
-                            if ui.rect_contains_pointer(ui.max_rect())
-                                && ui.input(|i| i.pointer.any_click())
-                            {
-                                clicked_pane = Some(ActivePane::Primary);
-                            }
-                        });
+                        },
+                    );
 
                     let s_stroke = if self.active_pane == ActivePane::Secondary {
                         Stroke::new(1.0, self.theme.accent.linear_multiply(0.5))
                     } else {
                         Stroke::new(1.0, self.theme.border)
                     };
-                    Frame::new()
-                        .stroke(s_stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(4))
-                        .show(ui, |ui| {
-                            ui.set_width(pane_w - 8.0);
-                            ui.set_height(pane_h - 8.0);
-                            if let Some(tab) = &mut self.split_pane {
-                                secondary_act = show_file_view(
-                                    ui,
-                                    &self.theme,
-                                    self.lang,
-                                    view_mode,
-                                    density,
-                                    &mut self.col_widths,
-                                    &tab.entries,
-                                    &tab.visible_indices,
-                                    &tab.selected_indices,
-                                    &self.config.custom_pins,
-                                    &self.config.file_tags,
-                                    &self.config.folder_colors,
-                                    tab.sort,
-                                    tab.loading,
-                                    tab.error_message.as_deref(),
-                                    has_cb,
-                                    tab.virtual_zip.is_some(),
-                                    tab.group_by_date,
-                                    &mut tab.collapsed_groups,
-                                    &mut self.internal_drag,
-                                    &mut self.marquee_start,
-                                    &mut self.inline_rename,
-                                    &mut self.inline_rename_just_opened,
-                                    &self.new_templates,
-                                    &self.thumb_textures,
-                                    &self.thumb_requested,
-                                    &mut needed_thumbs,
-                                    &self.git_statuses,
-                                    &mut self.grid_cols,
-                                );
-                                if let Some(sources) = self.internal_drag.as_ref()
-                                    && self.active_pane == ActivePane::Primary
-                                    && ui.rect_contains_pointer(ui.max_rect())
-                                    && ui.input(|i| i.pointer.any_released())
-                                {
-                                    let target_dir = tab.current_path.clone();
-                                    let srcs = sources.clone();
-                                    self.internal_drag = None;
-                                    secondary_act = Some(FileViewAction::DropInto {
-                                        sources: srcs,
-                                        target_dir,
-                                    });
-                                }
-                            }
-                            if ui.rect_contains_pointer(ui.max_rect())
-                                && ui.input(|i| i.pointer.any_click())
-                            {
-                                clicked_pane = Some(ActivePane::Secondary);
-                            }
-                        });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(pane_w, pane_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            Frame::new()
+                                .stroke(s_stroke)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(4))
+                                .show(ui, |ui| {
+                                    ui.set_width(pane_w - 10.0);
+                                    ui.set_height(pane_h - 10.0);
+                                    if let Some(tab) = &mut self.split_pane {
+                                        secondary_act = show_file_view(
+                                            ui,
+                                            &self.theme,
+                                            self.lang,
+                                            view_mode,
+                                            density,
+                                            &mut self.col_widths,
+                                            &tab.entries,
+                                            &tab.visible_indices,
+                                            &tab.selected_indices,
+                                            &self.config.custom_pins,
+                                            &self.config.file_tags,
+                                            &self.config.folder_colors,
+                                            tab.sort,
+                                            tab.loading,
+                                            tab.error_message.as_deref(),
+                                            has_cb,
+                                            tab.virtual_zip.is_some(),
+                                            tab.group_by_date,
+                                            &mut tab.collapsed_groups,
+                                            &mut self.internal_drag,
+                                            &mut self.marquee_start,
+                                            &mut self.inline_rename,
+                                            &mut self.inline_rename_just_opened,
+                                            &self.new_templates,
+                                            &self.thumb_textures,
+                                            &self.thumb_requested,
+                                            &mut needed_thumbs,
+                                            &self.git_statuses,
+                                            self.config.single_click_open,
+                                            &mut self.grid_cols,
+                                        );
+                                        if let Some(sources) = self.internal_drag.as_ref()
+                                            && self.active_pane == ActivePane::Primary
+                                            && ui.rect_contains_pointer(ui.max_rect())
+                                            && ui.input(|i| i.pointer.any_released())
+                                        {
+                                            let target_dir = tab.current_path.clone();
+                                            let srcs = sources.clone();
+                                            self.internal_drag = None;
+                                            secondary_act = Some(FileViewAction::DropInto {
+                                                sources: srcs,
+                                                target_dir,
+                                            });
+                                        }
+                                    }
+                                    if ui.rect_contains_pointer(ui.max_rect())
+                                        && ui.input(|i| i.pointer.any_click())
+                                    {
+                                        clicked_pane = Some(ActivePane::Secondary);
+                                    }
+                                });
+                        },
+                    );
                 });
 
                 if let Some(p) = clicked_pane {
@@ -4718,6 +4968,7 @@ impl eframe::App for ExplorerApp {
                         &self.thumb_requested,
                         &mut needed_thumbs,
                         &self.git_statuses,
+                        self.config.single_click_open,
                         &mut self.grid_cols,
                     );
                     if let Some(act) = act {

@@ -9,9 +9,13 @@
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#%EF%B8%8F-build--run)
 
-[Features](#-key-features) • [Themes & Settings](#-themes-customization--windows-integration) • [Operators](#-search--filter-operators) • [Shortcuts](#%EF%B8%8F-keyboard-shortcuts) • [Architecture](#-architecture) • [Build](#-build--run)
+[Preview](#-preview) • [Features](#-key-features) • [Themes & Settings](#-themes-customization--windows-integration) • [Operators](#-search--filter-operators) • [Shortcuts](#%EF%B8%8F-keyboard-shortcuts) • [Architecture](#-architecture) • [Build](#-build--run)
 
 </div>
+
+<p align="center">
+  <img src="assets/preview.png" alt="Endfex Preview" width="880" />
+</p>
 
 ---
 
@@ -60,8 +64,8 @@ Windows File Explorer is heavy, inconsistent across views, and often stalls on h
 Press **`Ctrl+,`** (or open **Settings** from `Ctrl+K` / `•••` menu) to open the searchable two-column Settings modal (`General`, `Appearance`, `Behavior`, `Downloads`, and `System & Tools`):
 - **5 Built-in Theme Presets:** `Dark`, `Light`, `Nord`, `Dracula`, and `Catppuccin`
 - **Accent Colors & Custom Picker:** `Blue`, `Teal`, `Lavender`, `Peach`, `Pink`, plus a full custom sRGB accent color picker
-- **Multilingual UI (8 Languages):** `EN`, `ID`, `JP`, `KR`, `CN`, `ES`, `FR`, and `DE` (auto-detects OS locale with in-app switcher)
-- **Workspace & Behavior Controls:** Density (`Comfortable` / `Compact`), default view mode, `Show Hidden`, `Details Panel`, `Vim Mode (j/k/h/l)`, paste conflict handling (`Always Ask` / `Auto Keep Both` / `Auto Overwrite`), Downloads date grouping (`Today / Older`), and **Auto-Sort Downloads Rules**
+- **Multilingual UI (8 Languages):** `EN`, `ID`, `JP`, `KR`, `CN`, `ES`, `FR`, and `DE` (auto-detects OS locale with in-app switcher across menus, settings, and file dialogs)
+- **Workspace & Behavior Controls:** Density (`Comfortable` / `Compact`), default view mode, `Show Hidden`, `Details Panel`, **Single-click to open**, **Confirm before deleting**, `Vim Mode (j/k/h/l)`, paste conflict handling (`Always Ask` / `Auto Keep Both` / `Auto Overwrite`), Downloads date grouping (`Today / Older`), and **Auto-Sort Downloads Rules**
 - **Optional Windows Explorer Integration & Maintenance:** Toggle **`Open with Endfex`** in Windows Explorer folder & background context menus (`HKCU\Software\Classes` — **no Administrator rights required**), **Restart as Admin**, rebuild the NTFS USN index, clear thumbnail cache, or reset all settings to default
 
 ---
@@ -114,7 +118,7 @@ src/
 ├── shell_new.rs          # ShellNew template discovery, shortcuts & HKCU Explorer integration
 ├── tray.rs               # Windows System Tray integration
 ├── watcher.rs            # Filesystem directory change watcher
-├── i18n.rs               # English & Indonesian localization
+├── i18n.rs               # 8-language localization (EN, ID, JP, KR, CN, ES, FR, DE)
 └── ui/                   # eframe/egui components (commandbar, file_view, settings_modal, sidebar, preview, theme, etc.)
 ```
 

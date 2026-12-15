@@ -84,6 +84,7 @@ pub fn show_file_view(
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
     git_statuses: &HashMap<PathBuf, char>,
+    single_click_open: bool,
     grid_cols: &mut usize,
 ) -> Option<FileViewAction> {
     let mut action = None;
@@ -207,6 +208,7 @@ pub fn show_file_view(
                 &mut any_item_hovered,
                 &mut item_rects,
                 track_rects,
+                single_click_open,
                 &mut action,
             );
         }
@@ -234,6 +236,7 @@ pub fn show_file_view(
                 &mut any_item_hovered,
                 &mut item_rects,
                 track_rects,
+                single_click_open,
                 grid_cols,
                 &mut action,
             );
@@ -347,6 +350,7 @@ fn show_list_rows(
     any_item_hovered: &mut bool,
     item_rects: &mut Vec<(usize, egui::Rect)>,
     track_rects: bool,
+    single_click_open: bool,
     action: &mut Option<FileViewAction>,
 ) {
     let col_mod_w = col_widths[0];
@@ -360,23 +364,38 @@ fn show_list_rows(
         .unwrap_or(0);
 
     let grouped_rows: Option<Vec<ListRow>> = if group_by_date {
-        let mut grouped: BTreeMap<DateGroup, Vec<usize>> = BTreeMap::new();
+        const GROUPS: [DateGroup; 6] = [
+            DateGroup::Today,
+            DateGroup::Yesterday,
+            DateGroup::EarlierThisWeek,
+            DateGroup::EarlierThisMonth,
+            DateGroup::LastMonth,
+            DateGroup::Older,
+        ];
+        let mut buckets: [Vec<usize>; 6] = Default::default();
         for &idx in visible_indices {
-            let g = classify_date_group(entries[idx].modified);
-            grouped.entry(g).or_default().push(idx);
+            let b_idx = match classify_date_group(entries[idx].modified) {
+                DateGroup::Today => 0,
+                DateGroup::Yesterday => 1,
+                DateGroup::EarlierThisWeek => 2,
+                DateGroup::EarlierThisMonth => 3,
+                DateGroup::LastMonth => 4,
+                DateGroup::Older => 5,
+            };
+            buckets[b_idx].push(idx);
         }
         let mut out = Vec::with_capacity(visible_indices.len() + 6);
         let reverse_groups = sort.column == SortColumn::Modified && sort.ascending;
-        let iter: Box<dyn Iterator<Item = (DateGroup, Vec<usize>)>> = if reverse_groups {
-            Box::new(grouped.into_iter().rev())
-        } else {
-            Box::new(grouped.into_iter())
-        };
-        for (grp, idxs) in iter {
-            let count = idxs.len();
+        for step in 0..6 {
+            let i = if reverse_groups { 5 - step } else { step };
+            if buckets[i].is_empty() {
+                continue;
+            }
+            let grp = GROUPS[i];
+            let count = buckets[i].len();
             out.push(ListRow::GroupHeader(grp, count));
             if !collapsed_groups.contains(&grp) {
-                for idx in idxs {
+                for &idx in &buckets[i] {
                     out.push(ListRow::Item(idx));
                 }
             }
@@ -558,7 +577,11 @@ fn show_list_rows(
                     job.wrap = egui::text::TextWrapping::truncate_at_width(max_name);
                     let name_galley = ui.painter().layout_job(job);
                     let nw = name_galley.size().x;
-                    ui.painter().galley(
+                    let name_clip = egui::Rect::from_min_max(
+                        pos2(name_x, rect.top()),
+                        pos2(rect.left() + col_name_w - 4.0, rect.bottom()),
+                    );
+                    ui.painter().with_clip_rect(name_clip).galley(
                         pos2(name_x, rect.center().y - name_galley.size().y * 0.5),
                         name_galley,
                         name_color,
@@ -585,6 +608,7 @@ fn show_list_rows(
                     ui,
                     &entry.modified_label,
                     x,
+                    col_mod_w,
                     rect.center().y,
                     theme.text_secondary,
                     &font,
@@ -606,6 +630,7 @@ fn show_list_rows(
                     ui,
                     &entry.size_label,
                     x,
+                    col_size_w,
                     rect.center().y,
                     theme.text_secondary,
                     &font,
@@ -615,6 +640,7 @@ fn show_list_rows(
                     ui,
                     entry.kind.label(lang),
                     x,
+                    col_kind_w,
                     rect.center().y,
                     theme.text_secondary,
                     &font,
@@ -689,6 +715,7 @@ fn show_list_rows(
                     has_clipboard,
                     in_virtual_zip,
                     internal_drag,
+                    single_click_open,
                     lang,
                     theme,
                     action,
@@ -721,6 +748,7 @@ fn show_grid_rows(
     any_item_hovered: &mut bool,
     item_rects: &mut Vec<(usize, egui::Rect)>,
     track_rects: bool,
+    single_click_open: bool,
     grid_cols: &mut usize,
     action: &mut Option<FileViewAction>,
 ) {
@@ -847,6 +875,7 @@ fn show_grid_rows(
                             has_clipboard,
                             in_virtual_zip,
                             internal_drag,
+                            single_click_open,
                             lang,
                             theme,
                             action,
@@ -1084,6 +1113,7 @@ fn handle_item_interaction(
     has_clipboard: bool,
     in_virtual_zip: bool,
     internal_drag: &mut Option<Vec<PathBuf>>,
+    single_click_open: bool,
     lang: Lang,
     theme: &AppTheme,
     action: &mut Option<FileViewAction>,
@@ -1129,11 +1159,13 @@ fn handle_item_interaction(
             *action = Some(FileViewAction::SelectRange(entry_idx));
         } else if ctrl {
             *action = Some(FileViewAction::SelectToggle(entry_idx));
+        } else if single_click_open {
+            *action = Some(FileViewAction::Open(entry.path.clone(), entry.is_dir));
         } else {
             *action = Some(FileViewAction::SelectSingle(entry_idx));
         }
     }
-    if resp.double_clicked() {
+    if resp.double_clicked() && !single_click_open {
         *action = Some(FileViewAction::Open(entry.path.clone(), entry.is_dir));
     }
     if resp.middle_clicked() && entry.is_dir {
@@ -1761,6 +1793,7 @@ fn draw_cell_text(
     ui: &egui::Ui,
     text: &str,
     x: f32,
+    max_w: f32,
     center_y: f32,
     color: Color32,
     font: &FontId,
@@ -1768,6 +1801,11 @@ fn draw_cell_text(
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font.clone(), color);
+    let clip = egui::Rect::from_min_max(
+        pos2(x + 4.0, center_y - 14.0),
+        pos2(x + max_w - 2.0, center_y + 14.0),
+    );
     ui.painter()
+        .with_clip_rect(clip)
         .galley(pos2(x + 8.0, center_y - galley.size().y * 0.5), galley, color);
 }

@@ -1316,6 +1316,428 @@ impl Lang {
             Self::De => format!("{used} von {total} belegt · {free} frei"),
         }
     }
+
+    pub fn properties_title(self) -> &'static str {
+        match self {
+            Self::En => "Properties",
+            Self::Id => "Properti",
+            Self::Ja => "プロパティ",
+            Self::Ko => "속성",
+            Self::Zh => "属性",
+            Self::Es => "Propiedades",
+            Self::Fr => "Propriétés",
+            Self::De => "Eigenschaften",
+        }
+    }
+
+    pub fn folder_size_computing(self) -> &'static str {
+        match self {
+            Self::En => "Calculating...",
+            Self::Id => "Menghitung...",
+            Self::Ja => "計算中...",
+            Self::Ko => "계산 중...",
+            Self::Zh => "计算中...",
+            Self::Es => "Calculando...",
+            Self::Fr => "Calcul en cours...",
+            Self::De => "Wird berechnet...",
+        }
+    }
+
+    pub fn conflict_title(self, count: usize) -> String {
+        match self {
+            Self::En => if count == 1 { "Replace this file?".to_owned() } else { format!("Replace {count} files?") },
+            Self::Id => if count == 1 { "Timpa file ini?".to_owned() } else { format!("Timpa {count} file?") },
+            Self::Ja => if count == 1 { "このファイルを置き換えますか？".to_owned() } else { format!("{count} 個のファイルを置き換えますか？") },
+            Self::Ko => if count == 1 { "이 파일을 바꾸시겠습니까?".to_owned() } else { format!("{count}개 파일을 바꾸시겠습니까?") },
+            Self::Zh => if count == 1 { "替换此文件？".to_owned() } else { format!("替换 {count} 个文件？") },
+            Self::Es => if count == 1 { "¿Reemplazar este archivo?".to_owned() } else { format!("¿Reemplazar {count} archivos?") },
+            Self::Fr => if count == 1 { "Remplacer ce fichier ?".to_owned() } else { format!("Remplacer {count} fichiers ?") },
+            Self::De => if count == 1 { "Diese Datei ersetzen?".to_owned() } else { format!("{count} Dateien ersetzen?") },
+        }
+    }
+
+    pub fn conflict_same_desc(self, size: &str, dt: &str) -> String {
+        match self {
+            Self::En => format!(" already exists in this folder. Both copies are {size} and dated {dt}."),
+            Self::Id => format!(" sudah ada di folder ini. Kedua salinan berukuran {size} dan bertanggal {dt}."),
+            Self::Ja => format!(" はこのフォルダーに既に存在します。両方とも {size} ({dt}) です。"),
+            Self::Ko => format!(" 항목이 이 폴더에 이미 있습니다. 두 파일 모두 {size} ({dt})입니다."),
+            Self::Zh => format!(" 已在此文件夹中存在。两份副本均为 {size} ({dt})。"),
+            Self::Es => format!(" ya existe en esta carpeta. Ambas copias son de {size} ({dt})."),
+            Self::Fr => format!(" existe déjà dans ce dossier. Les deux font {size} ({dt})."),
+            Self::De => format!(" existiert bereits in diesem Ordner. Beide sind {size} ({dt})."),
+        }
+    }
+
+    pub fn conflict_diff_desc(self, src_sz: &str, src_dt: &str, dst_sz: &str, dst_dt: &str) -> String {
+        match self {
+            Self::En => format!(" already exists in this folder. Incoming is {src_sz} ({src_dt}); existing is {dst_sz} ({dst_dt})."),
+            Self::Id => format!(" sudah ada di folder ini. File baru {src_sz} ({src_dt}); file lama {dst_sz} ({dst_dt})."),
+            Self::Ja => format!(" は既に存在します。新しいファイル: {src_sz} ({src_dt})、既存: {dst_sz} ({dst_dt})。"),
+            Self::Ko => format!(" 항목이 이미 있습니다. 새 파일: {src_sz} ({src_dt}), 기존: {dst_sz} ({dst_dt})."),
+            Self::Zh => format!(" 已存在。传入: {src_sz} ({src_dt})；现有: {dst_sz} ({dst_dt})。"),
+            Self::Es => format!(" ya existe. Nuevo: {src_sz} ({src_dt}); existente: {dst_sz} ({dst_dt})."),
+            Self::Fr => format!(" existe déjà. Nouveau : {src_sz} ({src_dt}) ; existant : {dst_sz} ({dst_dt})."),
+            Self::De => format!(" existiert bereits. Neu: {src_sz} ({src_dt}); vorhanden: {dst_sz} ({dst_dt})."),
+        }
+    }
+
+    pub fn conflict_multi_desc(self, count: usize) -> String {
+        match self {
+            Self::En => format!("{count} items already exist in this folder:"),
+            Self::Id => format!("{count} item sudah ada di folder ini:"),
+            Self::Ja => format!("{count} 個の項目が既に存在します:"),
+            Self::Ko => format!("{count}개 항목이 이미 있습니다:"),
+            Self::Zh => format!("此文件夹中已存在 {count} 个项目:"),
+            Self::Es => format!("{count} elementos ya existen en esta carpeta:"),
+            Self::Fr => format!("{count} éléments existent déjà dans ce dossier :"),
+            Self::De => format!("{count} Elemente existieren bereits in diesem Ordner:"),
+        }
+    }
+
+    pub fn conflict_skip(self) -> &'static str {
+        match self {
+            Self::En => "Skip",
+            Self::Id => "Lewati",
+            Self::Ja => "スキップ",
+            Self::Ko => "건너뛰기",
+            Self::Zh => "跳过",
+            Self::Es => "Omitir",
+            Self::Fr => "Ignorer",
+            Self::De => "Überspringen",
+        }
+    }
+
+    pub fn conflict_if_newer(self) -> &'static str {
+        match self {
+            Self::En => "If newer",
+            Self::Id => "Jika terbaru",
+            Self::Ja => "新しければ上書き",
+            Self::Ko => "더 최신인 경우",
+            Self::Zh => "若较新则覆盖",
+            Self::Es => "Si es más nuevo",
+            Self::Fr => "Si plus récent",
+            Self::De => "Falls neuer",
+        }
+    }
+
+    pub fn conflict_overwrite(self) -> &'static str {
+        match self {
+            Self::En => "Overwrite",
+            Self::Id => "Timpa",
+            Self::Ja => "上書き",
+            Self::Ko => "덮어쓰기",
+            Self::Zh => "覆盖",
+            Self::Es => "Sobrescribir",
+            Self::Fr => "Écraser",
+            Self::De => "Überschreiben",
+        }
+    }
+
+    pub fn conflict_keep_both(self) -> &'static str {
+        match self {
+            Self::En => "Keep both",
+            Self::Id => "Simpan keduanya",
+            Self::Ja => "両方残す",
+            Self::Ko => "둘 다 유지",
+            Self::Zh => "保留两者",
+            Self::Es => "Conservar ambos",
+            Self::Fr => "Garder les deux",
+            Self::De => "Beide behalten",
+        }
+    }
+
+    pub fn confirm_delete_title(self, count: usize) -> String {
+        match self {
+            Self::En => if count == 1 { "Move to Recycle Bin?".to_owned() } else { format!("Move {count} items to Recycle Bin?") },
+            Self::Id => if count == 1 { "Pindahkan ke Recycle Bin?".to_owned() } else { format!("Pindahkan {count} item ke Recycle Bin?") },
+            Self::Ja => if count == 1 { "ごみ箱に移動しますか？".to_owned() } else { format!("{count} 個の項目をごみ箱に移動しますか？") },
+            Self::Ko => if count == 1 { "휴지통으로 이동할까요?".to_owned() } else { format!("{count}개 항목을 휴지통으로 이동할까요?") },
+            Self::Zh => if count == 1 { "移到回收站？".to_owned() } else { format!("将 {count} 个项目移到回收站？") },
+            Self::Es => if count == 1 { "¿Mover a la Papelera?".to_owned() } else { format!("¿Mover {count} elementos a la Papelera?") },
+            Self::Fr => if count == 1 { "Déplacer vers la Corbeille ?".to_owned() } else { format!("Déplacer {count} éléments vers la Corbeille ?") },
+            Self::De => if count == 1 { "In den Papierkorb verschieben?".to_owned() } else { format!("{count} Elemente in den Papierkorb?") },
+        }
+    }
+
+    pub fn confirm_delete_desc(self, name: &str, count: usize) -> String {
+        match self {
+            Self::En => if count == 1 { format!("Move \"{name}\" to the Recycle Bin. You can restore it later from there.") } else { format!("{count} selected items will be sent to the Recycle Bin.") },
+            Self::Id => if count == 1 { format!("Pindahkan \"{name}\" ke Recycle Bin. Anda masih dapat memulihkannya nanti.") } else { format!("{count} item terpilih akan dipindahkan ke Recycle Bin.") },
+            Self::Ja => if count == 1 { format!("「{name}」をごみ箱に移動します。") } else { format!("選択した {count} 個の項目をごみ箱に移動します。") },
+            Self::Ko => if count == 1 { format!("\"{name}\" 항목을 휴지통으로 보냅니다.") } else { format!("선택한 {count}개 항목을 휴지통으로 보냅니다.") },
+            Self::Zh => if count == 1 { format!("将 \"{name}\" 移到回收站。") } else { format!("将所选 {count} 个项目移到回收站。") },
+            Self::Es => if count == 1 { format!("Mover \"{name}\" a la Papelera de reciclaje.") } else { format!("Se moverán {count} elementos a la Papelera.") },
+            Self::Fr => if count == 1 { format!("Déplacer « {name} » vers la Corbeille.") } else { format!("{count} éléments seront déplacés vers la Corbeille.") },
+            Self::De => if count == 1 { format!("„{name}“ in den Papierkorb verschieben.") } else { format!("{count} Elemente werden in den Papierkorb verschoben.") },
+        }
+    }
+
+    pub fn delete_label(self) -> &'static str {
+        match self {
+            Self::En => "Delete",
+            Self::Id => "Hapus",
+            Self::Ja => "削除",
+            Self::Ko => "삭제",
+            Self::Zh => "删除",
+            Self::Es => "Eliminar",
+            Self::Fr => "Supprimer",
+            Self::De => "Löschen",
+        }
+    }
+
+    pub fn search_settings_hint(self) -> &'static str {
+        match self {
+            Self::En => "Search settings...",
+            Self::Id => "Cari pengaturan...",
+            Self::Ja => "設定を検索...",
+            Self::Ko => "설정 검색...",
+            Self::Zh => "搜索设置...",
+            Self::Es => "Buscar ajustes...",
+            Self::Fr => "Rechercher...",
+            Self::De => "Einstellungen suchen...",
+        }
+    }
+
+    pub fn search_results_title(self) -> &'static str {
+        match self {
+            Self::En => "Search Results",
+            Self::Id => "Hasil Pencarian",
+            Self::Ja => "検索結果",
+            Self::Ko => "검색 결과",
+            Self::Zh => "搜索结果",
+            Self::Es => "Resultados",
+            Self::Fr => "Résultats",
+            Self::De => "Suchergebnisse",
+        }
+    }
+
+    pub fn search_results_subtitle(self, query: &str) -> String {
+        match self {
+            Self::En => format!("Showing settings matching \"{query}\""),
+            Self::Id => format!("Menampilkan pengaturan untuk \"{query}\""),
+            Self::Ja => format!("「{query}」に一致する設定"),
+            Self::Ko => format!("\"{query}\" 검색 결과"),
+            Self::Zh => format!("匹配 \"{query}\" 的设置"),
+            Self::Es => format!("Ajustes que coinciden con \"{query}\""),
+            Self::Fr => format!("Paramètres pour « {query} »"),
+            Self::De => format!("Einstellungen für „{query}“"),
+        }
+    }
+
+    pub fn settings_group_options(self) -> &'static str {
+        match self {
+            Self::En => "OPTIONS",
+            Self::Id => "OPSI",
+            Self::Ja => "オプション",
+            Self::Ko => "옵션",
+            Self::Zh => "选项",
+            Self::Es => "OPCIONES",
+            Self::Fr => "OPTIONS",
+            Self::De => "OPTIONEN",
+        }
+    }
+
+    pub fn settings_group_system(self) -> &'static str {
+        match self {
+            Self::En => "ADMIN & SYSTEM",
+            Self::Id => "ADMIN & SISTEM",
+            Self::Ja => "管理・システム",
+            Self::Ko => "관리 및 시스템",
+            Self::Zh => "管理与系统",
+            Self::Es => "SISTEMA",
+            Self::Fr => "SYSTÈME",
+            Self::De => "SYSTEM",
+        }
+    }
+
+    pub fn reset_defaults_label(self) -> &'static str {
+        match self {
+            Self::En => "Reset all to default",
+            Self::Id => "Reset ke bawaan",
+            Self::Ja => "既定値に戻す",
+            Self::Ko => "기본값으로 재설정",
+            Self::Zh => "恢复默认设置",
+            Self::Es => "Restablecer valores",
+            Self::Fr => "Réinitialiser",
+            Self::De => "Zurücksetzen",
+        }
+    }
+
+    pub fn tab_general(self) -> &'static str {
+        match self {
+            Self::En => "General",
+            Self::Id => "Umum",
+            Self::Ja => "一般",
+            Self::Ko => "일반",
+            Self::Zh => "常规",
+            Self::Es => "General",
+            Self::Fr => "Général",
+            Self::De => "Allgemein",
+        }
+    }
+
+    pub fn tab_appearance(self) -> &'static str {
+        match self {
+            Self::En => "Appearance",
+            Self::Id => "Tampilan",
+            Self::Ja => "外観",
+            Self::Ko => "모양",
+            Self::Zh => "外观",
+            Self::Es => "Apariencia",
+            Self::Fr => "Apparence",
+            Self::De => "Darstellung",
+        }
+    }
+
+    pub fn tab_behavior(self) -> &'static str {
+        match self {
+            Self::En => "Behavior",
+            Self::Id => "Perilaku",
+            Self::Ja => "動作",
+            Self::Ko => "동작",
+            Self::Zh => "行为",
+            Self::Es => "Comportamiento",
+            Self::Fr => "Comportement",
+            Self::De => "Verhalten",
+        }
+    }
+
+    pub fn tab_downloads(self) -> &'static str {
+        match self {
+            Self::En => "Downloads",
+            Self::Id => "Unduhan",
+            Self::Ja => "ダウンロード",
+            Self::Ko => "다운로드",
+            Self::Zh => "下载",
+            Self::Es => "Descargas",
+            Self::Fr => "Téléchargements",
+            Self::De => "Downloads",
+        }
+    }
+
+    pub fn tab_system(self) -> &'static str {
+        match self {
+            Self::En => "System & Tools",
+            Self::Id => "Sistem & Alat",
+            Self::Ja => "システムとツール",
+            Self::Ko => "시스템 및 도구",
+            Self::Zh => "系统与工具",
+            Self::Es => "Sistema",
+            Self::Fr => "Système",
+            Self::De => "System",
+        }
+    }
+
+    pub fn tab_subtitle(self, idx: u8) -> &'static str {
+        match (self, idx) {
+            (Self::Id, 0) => "Atur bahasa tampilan, mode tampilan default, kerapatan layout, dan panel.",
+            (Self::Id, 1) => "Sesuaikan preset tema, warna aksen, dan gaya visual Endfex.",
+            (Self::Id, 2) => "Atur navigasi klik/keyboard, konfirmasi hapus, grup Unduhan, dan konflik file.",
+            (Self::Id, 3) => "Kelola pengelompokan otomatis folder Downloads dan aturan ekstensi kustom.",
+            (Self::Id, _) => "Lihat versi aplikasi, integrasi Windows Explorer, hak admin, dan cache lokal.",
+            (Self::Ja, 0) => "表示言語、既定のレイアウト、行間隔、パネル表示を設定します。",
+            (Self::Ja, 1) => "テーマプリセットとアクセントカラーをカスタマイズします。",
+            (Self::Ja, 2) => "クリック操作、削除確認、ダウンロード整理、ファイル競合を設定します。",
+            (Self::Ja, 3) => "Downloads 自動仕分けと拡張子ルールを管理します。",
+            (Self::Ja, _) => "バージョン、エクスプローラー連携、管理者権限、キャッシュを管理します。",
+            (Self::Ko, 0) => "표시 언어, 기본 보기 모드, 밀도 및 패널 표시를 설정합니다.",
+            (Self::Ko, 1) => "테마 프리셋 및 강조 색상을 사용자 지정합니다.",
+            (Self::Ko, 2) => "클릭 열기, 삭제 확인, 다운로드 그룹화 및 충돌 처리를 제어합니다.",
+            (Self::Ko, 3) => "자동 다운로드 정리 및 확장자 규칙을 관리합니다.",
+            (Self::Ko, _) => "앱 버전, 탐색기 통합, 관리자 권한 및 캐시를 확인합니다.",
+            (Self::Zh, 0) => "配置显示语言、默认视图、布局密度和面板显示。",
+            (Self::Zh, 1) => "自定义主题预设和强调色。",
+            (Self::Zh, 2) => "控制单击打开、删除确认、下载分组和文件冲突处理。",
+            (Self::Zh, 3) => "管理下载文件夹自动分类和自定义扩展名规则。",
+            (Self::Zh, _) => "查看应用版本、资源管理器集成、管理员权限和本地缓存。",
+            (Self::Es, 0) => "Configura el idioma, vista predeterminada, densidad y paneles.",
+            (Self::Es, 1) => "Personaliza los temas y el color de acento en Endfex.",
+            (Self::Es, 2) => "Controla clic único, confirmación de borrado, descargas y conflictos.",
+            (Self::Es, 3) => "Gestiona la organización automática de Descargas y reglas de extensión.",
+            (Self::Es, _) => "Versión, integración con el Explorador, permisos y caché local.",
+            (Self::Fr, 0) => "Configurez la langue, la vue par défaut, la densité et les panneaux.",
+            (Self::Fr, 1) => "Personnalisez le thème et la couleur d'accentuation d'Endfex.",
+            (Self::Fr, 2) => "Contrôlez le simple clic, la confirmation de suppression et les conflits.",
+            (Self::Fr, 3) => "Gérez le tri automatique des Téléchargements et les règles par extension.",
+            (Self::Fr, _) => "Version, intégration Explorateur, élévation et caches locaux.",
+            (Self::De, 0) => "Sprache, Standardansicht, Dichte und sichtbare Bereiche festlegen.",
+            (Self::De, 1) => "Theme-Presets und Akzentfarben für Endfex anpassen.",
+            (Self::De, 2) => "Einfachklick, Löschbestätigung, Downloads und Konfliktlösung steuern.",
+            (Self::De, 3) => "Automatische Download-Sortierung und Dateityp-Regeln verwalten.",
+            (Self::De, _) => "App-Version, Explorer-Integration, Admin-Modus und Cache.",
+            (_, 0) => "Configure display language, default view mode, layout density, and panel visibility.",
+            (_, 1) => "Customize theme presets, accent colors, and visual styling across Endfex.",
+            (_, 2) => "Control click/keyboard navigation, delete prompts, Downloads grouping, and conflicts.",
+            (_, 3) => "Manage automatic Downloads organization and custom extension routing rules.",
+            _ => "View app version, Windows Explorer integration, elevation, and local caches.",
+        }
+    }
+
+    pub fn language_title(self) -> &'static str {
+        match self {
+            Self::En => "Language",
+            Self::Id => "Bahasa",
+            Self::Ja => "言語",
+            Self::Ko => "언어",
+            Self::Zh => "语言",
+            Self::Es => "Idioma",
+            Self::Fr => "Langue",
+            Self::De => "Sprache",
+        }
+    }
+
+    pub fn single_click_title(self) -> &'static str {
+        match self {
+            Self::En => "Single-click to open",
+            Self::Id => "Klik sekali untuk membuka",
+            Self::Ja => "シングルクリックで開く",
+            Self::Ko => "한 번 클릭으로 열기",
+            Self::Zh => "单击打开项目",
+            Self::Es => "Abrir con un solo clic",
+            Self::Fr => "Ouvrir d'un simple clic",
+            Self::De => "Mit Einfachklick öffnen",
+        }
+    }
+
+    pub fn single_click_desc(self) -> &'static str {
+        match self {
+            Self::En => "Open folders and files on single click (use Ctrl+Click to select without opening).",
+            Self::Id => "Buka folder dan file dengan sekali klik (pakai Ctrl+Klik untuk memilih saja).",
+            Self::Ja => "シングルクリックでフォルダーやファイルを開きます（選択のみは Ctrl+クリック）。",
+            Self::Ko => "한 번 클릭하여 폴더와 파일을 엽니다 (선택만 하려면 Ctrl+클릭).",
+            Self::Zh => "单击即可打开文件夹或文件（仅选中请按住 Ctrl+单击）。",
+            Self::Es => "Abre carpetas y archivos con un clic (Ctrl+Clic para seleccionar).",
+            Self::Fr => "Ouvre dossiers et fichiers au simple clic (Ctrl+Clic pour sélectionner).",
+            Self::De => "Ordner und Dateien per Einfachklick öffnen (Strg+Klick zum Markieren).",
+        }
+    }
+
+    pub fn confirm_delete_setting_title(self) -> &'static str {
+        match self {
+            Self::En => "Confirm before deleting",
+            Self::Id => "Konfirmasi sebelum menghapus",
+            Self::Ja => "削除前に確認する",
+            Self::Ko => "삭제 전 확인",
+            Self::Zh => "删除前确认",
+            Self::Es => "Confirmar antes de eliminar",
+            Self::Fr => "Confirmer avant de supprimer",
+            Self::De => "Vor dem Löschen bestätigen",
+        }
+    }
+
+    pub fn confirm_delete_setting_desc(self) -> &'static str {
+        match self {
+            Self::En => "Show a confirmation dialog before moving files or folders to the Recycle Bin.",
+            Self::Id => "Tampilkan dialog konfirmasi sebelum memindahkan file atau folder ke Recycle Bin.",
+            Self::Ja => "ごみ箱に移動する前に確認ダイアログを表示します。",
+            Self::Ko => "파일이나 폴더를 휴지통으로 보내기 전에 확인 창을 표시합니다.",
+            Self::Zh => "将文件或文件夹移至回收站前显示确认对话框。",
+            Self::Es => "Mostrar confirmación antes de enviar archivos a la Papelera.",
+            Self::Fr => "Afficher une confirmation avant de déplacer vers la Corbeille.",
+            Self::De => "Bestätigung vor dem Verschieben in den Papierkorb anzeigen.",
+        }
+    }
 }
 
 #[cfg(test)]
