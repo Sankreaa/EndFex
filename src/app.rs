@@ -340,7 +340,6 @@ impl ExplorerApp {
         );
         let thumb_loader = ThumbnailLoader::spawn(cc.egui_ctx.clone());
         let tray = SystemTray::spawn(cc.egui_ctx.clone());
-        let cached_global_index = load_global_index();
 
         let (tmpl_tx, tmpl_rx) = crossbeam_channel::bounded(1);
         let ctx_clone = cc.egui_ctx.clone();
@@ -371,7 +370,7 @@ impl ExplorerApp {
             col_widths: [115.0, 95.0, 100.0],
             preview_for_path: None,
             preview_content: PreviewContent::None,
-            global_index: cached_global_index,
+            global_index: Vec::new(),
             indexing_global: false,
             clipboard: None,
             internal_drag: None,
@@ -512,6 +511,15 @@ impl ExplorerApp {
     fn switch_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
+        }
+        // Trim large inactive tab entry lists to keep RAM low when many tabs are open.
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i != idx && t.entries.len() > 1500 {
+                t.entries.clear();
+                t.visible_indices.clear();
+                t.selected_indices.clear();
+                t.primary_idx = None;
+            }
         }
         self.active_tab = idx;
         self.active_pane = ActivePane::Primary;
@@ -975,6 +983,12 @@ impl ExplorerApp {
     }
 
     fn open_global_search(&mut self) {
+        if self.global_index.is_empty() {
+            let disk_index = load_global_index();
+            if !disk_index.is_empty() {
+                self.global_index = disk_index;
+            }
+        }
         if self.global_index.is_empty() && !self.indexing_global {
             self.indexing_global = true;
             let roots = if let Some(h) = &self.home_dir {
@@ -1422,7 +1436,7 @@ impl ExplorerApp {
                 if self.thumb_textures.insert(res.path.clone(), tex).is_none() {
                     self.thumb_order.push_back(res.path);
                 }
-                while self.thumb_order.len() > 160 {
+                while self.thumb_order.len() > 120 {
                     if let Some(oldest) = self.thumb_order.pop_front() {
                         self.thumb_textures.remove(&oldest);
                         self.thumb_requested.remove(&oldest);

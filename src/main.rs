@@ -30,6 +30,13 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    let threads = std::thread::available_parallelism()
+        .map(|p| (p.get() / 2).clamp(2, 4))
+        .unwrap_or(2);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global();
+
     let cfg = config::AppConfig::load();
     let win_w = cfg.window_width.clamp(760.0, 4096.0);
     let win_h = cfg.window_height.clamp(480.0, 2160.0);

@@ -354,7 +354,7 @@ fn show_list_rows(
         .max()
         .unwrap_or(0);
 
-    let rows: Vec<ListRow> = if group_by_date {
+    let grouped_rows: Option<Vec<ListRow>> = if group_by_date {
         let mut grouped: BTreeMap<DateGroup, Vec<usize>> = BTreeMap::new();
         for &idx in visible_indices {
             let g = classify_date_group(entries[idx].modified);
@@ -362,7 +362,7 @@ fn show_list_rows(
         }
         let mut out = Vec::with_capacity(visible_indices.len() + 6);
         for (grp, mut idxs) in grouped {
-            idxs.sort_by(|&a, &b| entries[b].modified.cmp(&entries[a].modified));
+            idxs.sort_unstable_by(|&a, &b| entries[b].modified.cmp(&entries[a].modified));
             let count = idxs.len();
             out.push(ListRow::GroupHeader(grp, count));
             if !collapsed_groups.contains(&grp) {
@@ -371,11 +371,14 @@ fn show_list_rows(
                 }
             }
         }
-        out
+        Some(out)
     } else {
-        visible_indices.iter().copied().map(ListRow::Item).collect()
+        None
     };
 
+    let total_rows = grouped_rows
+        .as_ref()
+        .map_or(visible_indices.len(), Vec::len);
     let row_height = match density {
         Density::Compact => 26.0,
         Density::Comfortable => 36.0,
@@ -383,9 +386,12 @@ fn show_list_rows(
     egui::ScrollArea::vertical()
         .id_salt("file_table_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, row_height, rows.len(), |ui, row_range| {
+        .show_rows(ui, row_height, total_rows, |ui, row_range| {
             for row_pos in row_range {
-                let row = rows[row_pos];
+                let row = match &grouped_rows {
+                    Some(r) => r[row_pos],
+                    None => ListRow::Item(visible_indices[row_pos]),
+                };
                 let entry_idx = match row {
                     ListRow::GroupHeader(grp, count) => {
                         let (rect, resp) = ui.allocate_exact_size(
