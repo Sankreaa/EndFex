@@ -1,8 +1,9 @@
 use crate::fs_ops::{
-    DuplicateGroup, FileEntry, FileKind, IndexedItem, SortState, build_global_index,
-    compress_to_zip, compute_folder_size_recursive, compute_sha256, content_search_directory,
-    copy_recursive, deep_search_directory, extract_zip_here, find_duplicates, list_zip_entries,
-    move_path, move_to_trash, scan_directory, sort_entries, unique_destination,
+    ConflictPolicy, DuplicateGroup, FileEntry, FileHashes, FileKind, IndexedItem, SortState,
+    build_global_index, compress_to_zip, compute_all_hashes, compute_folder_size_recursive,
+    content_search_directory, copy_recursive, deep_search_directory, extract_single_zip_entry,
+    extract_zip_here, find_duplicates, list_zip_entries, move_path, move_to_trash, scan_directory,
+    scan_zip_virtual_entries, sort_entries, unique_destination,
 };
 use crate::i18n::Lang;
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -54,6 +55,26 @@ pub enum WorkerCommand {
         target_dir: PathBuf,
         is_move: bool,
     },
+    PasteWithPolicy {
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        is_move: bool,
+        policy: ConflictPolicy,
+    },
+    ScanZip {
+        tab_id: u64,
+        request_id: u64,
+        zip_path: PathBuf,
+        lang: Lang,
+    },
+    ExtractZipEntry {
+        zip_path: PathBuf,
+        entry_name: String,
+        target_dir: PathBuf,
+    },
+    ComputeAllHashes {
+        path: PathBuf,
+    },
     DeleteToTrash {
         paths: Vec<PathBuf>,
         refresh_dir: PathBuf,
@@ -79,9 +100,6 @@ pub enum WorkerCommand {
     ExtractZip {
         archive: PathBuf,
         target_dir: PathBuf,
-    },
-    ComputeSha256 {
-        path: PathBuf,
     },
     ExecuteMoves {
         moves: Vec<(PathBuf, PathBuf)>,
@@ -129,8 +147,9 @@ pub enum WorkerEvent {
         path: PathBuf,
         payload: PreviewPayload,
     },
-    Sha256Computed {
-        result: Result<String, String>,
+    AllHashesComputed {
+        path: PathBuf,
+        result: Result<FileHashes, String>,
     },
     FolderSizesComputed {
         tab_id: u64,
@@ -484,9 +503,104 @@ fn handle_command(cmd: WorkerCommand) -> WorkerEvent {
                 },
             }
         }
-        WorkerCommand::ComputeSha256 { path } => WorkerEvent::Sha256Computed {
-            result: compute_sha256(&path).map_err(|e| format!("SHA-256 error: {e}")),
+        WorkerCommand::ComputeAllHashes { path } => WorkerEvent::AllHashesComputed {
+            result: compute_all_hashes(&path).map_err(|e| format!("Hash error: {e}")),
+            path,
         },
+        WorkerCommand::ScanZip {
+            tab_id,
+            request_id,
+            zip_path,
+            lang,
+        } => {
+            let result = scan_zip_virtual_entries(&zip_path, lang)
+                .map_err(|e| format!("ZIP error: {e}"));
+            WorkerEvent::DirScanned {
+                tab_id,
+                request_id,
+                path: zip_path,
+                result,
+            }
+        }
+        WorkerCommand::ExtractZipEntry {
+            zip_path,
+            entry_name,
+            target_dir,
+        } => match extract_single_zip_entry(&zip_path, &entry_name, &target_dir) {
+            Ok(dest) => WorkerEvent::OpCompleted {
+                message: format!(
+                    "Extracted: {}",
+                    dest.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                error: None,
+                refresh_dir: target_dir,
+            },
+            Err(e) => WorkerEvent::OpCompleted {
+                message: String::new(),
+                error: Some(format!("Extract error: {e}")),
+                refresh_dir: target_dir,
+            },
+        },
+        WorkerCommand::PasteWithPolicy {
+            sources,
+            target_dir,
+            is_move,
+            policy,
+        } => {
+            let mut count = 0usize;
+            for src in &sources {
+                let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_move && src.parent() == Some(target_dir.as_path()) {
+                    continue;
+                }
+                let direct = target_dir.join(file_name);
+                let dst = if direct.exists() {
+                    match policy {
+                        ConflictPolicy::Skip => continue,
+                        ConflictPolicy::KeepBoth => unique_destination(&target_dir, file_name),
+                        ConflictPolicy::Overwrite => direct,
+                        ConflictPolicy::OverwriteIfNewer => {
+                            let sm = fs::metadata(src).and_then(|m| m.modified()).ok();
+                            let dm = fs::metadata(&direct).and_then(|m| m.modified()).ok();
+                            if sm > dm {
+                                direct
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    direct
+                };
+                if dst.exists() && policy == ConflictPolicy::Overwrite || (dst == target_dir.join(file_name) && dst.exists()) {
+                    if dst.is_dir() {
+                        let _ = fs::remove_dir_all(&dst);
+                    } else {
+                        let _ = fs::remove_file(&dst);
+                    }
+                }
+                let res = if is_move {
+                    move_path(src, &dst)
+                } else {
+                    copy_recursive(src, &dst)
+                };
+                if let Err(e) = res {
+                    return WorkerEvent::OpCompleted {
+                        message: String::new(),
+                        error: Some(format!("Failed '{file_name}': {e}")),
+                        refresh_dir: target_dir,
+                    };
+                }
+                count += 1;
+            }
+            WorkerEvent::OpCompleted {
+                message: format!("{count} item(s) processed"),
+                error: None,
+                refresh_dir: target_dir,
+            }
+        }
         WorkerCommand::ExecuteMoves { moves, refresh_dir } => {
             let mut count = 0usize;
             for (from, to) in moves {
@@ -569,24 +683,34 @@ fn load_preview_payload(path: &PathBuf, kind: FileKind) -> PreviewPayload {
         {
             return PreviewPayload::None;
         }
-        let Ok(img) = image::open(path) else {
-            return PreviewPayload::None;
-        };
-        let orig_width = img.width();
-        let orig_height = img.height();
-        let thumb = if orig_width > 360 || orig_height > 360 {
-            img.resize(360, 360, FilterType::Triangle)
-        } else {
-            img
-        };
-        let rgba_img = thumb.to_rgba8();
-        let (w, h) = rgba_img.dimensions();
+        if let Ok(img) = image::open(path) {
+            let orig_width = img.width();
+            let orig_height = img.height();
+            let thumb = if orig_width > 360 || orig_height > 360 {
+                img.resize(360, 360, FilterType::Triangle)
+            } else {
+                img
+            };
+            let rgba_img = thumb.to_rgba8();
+            let (w, h) = rgba_img.dimensions();
+            return PreviewPayload::Image {
+                width: w as usize,
+                height: h as usize,
+                orig_width,
+                orig_height,
+                rgba: rgba_img.into_raw(),
+            };
+        }
+    }
+
+    // Fallback to Windows Shell / embedded thumbnail for videos, PDFs, PSDs, etc.
+    if let Some((width, height, rgba)) = crate::thumbnails::load_thumbnail_rgba(path, 360) {
         return PreviewPayload::Image {
-            width: w as usize,
-            height: h as usize,
-            orig_width,
-            orig_height,
-            rgba: rgba_img.into_raw(),
+            width,
+            height,
+            orig_width: width as u32,
+            orig_height: height as u32,
+            rgba,
         };
     }
 

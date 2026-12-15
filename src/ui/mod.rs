@@ -7,4 +7,5 @@ pub mod sidebar;
 pub mod tabbar;
 pub mod theme;
 pub mod topbar;
+pub mod tree_miller;
 pub mod treemap;

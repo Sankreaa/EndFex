@@ -1,11 +1,11 @@
 use crate::config::{Density, ViewMode};
-use crate::fs_ops::{FileEntry, SortColumn, SortState};
+use crate::fs_ops::{DateGroup, FileEntry, SortColumn, SortState, classify_date_group};
 use crate::i18n::Lang;
 use crate::ui::icons::draw_file_kind_icon;
 use crate::ui::sidebar::tag_color;
 use crate::ui::theme::AppTheme;
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Sense, Stroke, StrokeKind, Vec2, pos2};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 pub enum FileViewAction {
@@ -27,6 +27,9 @@ pub enum FileViewAction {
     ContextPinSidebar(PathBuf, bool),
     ContextCompressZip(Vec<PathBuf>),
     ContextExtractZip(PathBuf),
+    ContextExtractSingleZip(String),
+    ContextComputeHashes(PathBuf),
+    ContextCreateLink(PathBuf),
     ContextProperties(PathBuf),
     ContextSetTag(Vec<PathBuf>, Option<String>),
     QuickLook(usize),
@@ -54,7 +57,13 @@ pub fn show_file_view(
     loading: bool,
     error: Option<&str>,
     has_clipboard: bool,
+    in_virtual_zip: bool,
+    group_by_date: bool,
+    collapsed_groups: &mut BTreeSet<DateGroup>,
     internal_drag: &mut Option<Vec<PathBuf>>,
+    thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
+    thumb_requested: &HashSet<PathBuf>,
+    needed_thumbs: &mut Vec<PathBuf>,
 ) -> Option<FileViewAction> {
     let mut action = None;
     let avail_w = ui.available_width();
@@ -136,8 +145,14 @@ pub fn show_file_view(
                 custom_pins,
                 file_tags,
                 has_clipboard,
+                in_virtual_zip,
+                group_by_date,
+                collapsed_groups,
                 internal_drag,
                 avail_w,
+                thumbnails,
+                thumb_requested,
+                needed_thumbs,
                 &mut action,
             );
         }
@@ -151,15 +166,25 @@ pub fn show_file_view(
                 selected_indices,
                 custom_pins,
                 has_clipboard,
+                in_virtual_zip,
                 internal_drag,
                 avail_w,
+                thumbnails,
+                thumb_requested,
+                needed_thumbs,
                 &mut action,
             );
         }
-        ViewMode::Treemap => {}
+        ViewMode::Tree | ViewMode::Miller | ViewMode::Treemap => {}
     }
 
     action
+}
+
+#[derive(Clone, Copy)]
+enum ListRow {
+    GroupHeader(DateGroup, usize),
+    Item(usize),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,8 +200,14 @@ fn show_list_rows(
     custom_pins: &[PathBuf],
     file_tags: &BTreeMap<PathBuf, String>,
     has_clipboard: bool,
+    in_virtual_zip: bool,
+    group_by_date: bool,
+    collapsed_groups: &mut BTreeSet<DateGroup>,
     internal_drag: &mut Option<Vec<PathBuf>>,
     avail_w: f32,
+    thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
+    thumb_requested: &HashSet<PathBuf>,
+    needed_thumbs: &mut Vec<PathBuf>,
     action: &mut Option<FileViewAction>,
 ) {
     let col_mod_w = col_widths[0];
@@ -189,6 +220,28 @@ fn show_list_rows(
         .max()
         .unwrap_or(0);
 
+    let rows: Vec<ListRow> = if group_by_date {
+        let mut grouped: BTreeMap<DateGroup, Vec<usize>> = BTreeMap::new();
+        for &idx in visible_indices {
+            let g = classify_date_group(entries[idx].modified);
+            grouped.entry(g).or_default().push(idx);
+        }
+        let mut out = Vec::with_capacity(visible_indices.len() + 6);
+        for (grp, mut idxs) in grouped {
+            idxs.sort_by(|&a, &b| entries[b].modified.cmp(&entries[a].modified));
+            let count = idxs.len();
+            out.push(ListRow::GroupHeader(grp, count));
+            if !collapsed_groups.contains(&grp) {
+                for idx in idxs {
+                    out.push(ListRow::Item(idx));
+                }
+            }
+        }
+        out
+    } else {
+        visible_indices.iter().copied().map(ListRow::Item).collect()
+    };
+
     let row_height = match density {
         Density::Compact => 26.0,
         Density::Comfortable => 36.0,
@@ -196,9 +249,54 @@ fn show_list_rows(
     egui::ScrollArea::vertical()
         .id_salt("file_table_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, row_height, visible_indices.len(), |ui, row_range| {
+        .show_rows(ui, row_height, rows.len(), |ui, row_range| {
             for row_pos in row_range {
-                let entry_idx = visible_indices[row_pos];
+                let row = rows[row_pos];
+                let entry_idx = match row {
+                    ListRow::GroupHeader(grp, count) => {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), row_height),
+                            Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(6), theme.bg_hover);
+                        }
+                        let collapsed = collapsed_groups.contains(&grp);
+                        let chev = if collapsed { "▸" } else { "▾" };
+                        let title = format!("{chev}  {} ({count})", grp.label(lang));
+                        let galley = ui.painter().layout_no_wrap(
+                            title,
+                            FontId::proportional(13.0),
+                            theme.text_primary,
+                        );
+                        let tw = galley.size().x;
+                        ui.painter().galley(
+                            pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            theme.text_primary,
+                        );
+                        let line_start = rect.left() + 20.0 + tw;
+                        if line_start < rect.right() - 12.0 {
+                            ui.painter().line_segment(
+                                [
+                                    pos2(line_start, rect.center().y),
+                                    pos2(rect.right() - 10.0, rect.center().y),
+                                ],
+                                egui::Stroke::new(0.8, theme.border),
+                            );
+                        }
+                        if resp.clicked() {
+                            if collapsed {
+                                collapsed_groups.remove(&grp);
+                            } else {
+                                collapsed_groups.insert(grp);
+                            }
+                        }
+                        continue;
+                    }
+                    ListRow::Item(idx) => idx,
+                };
                 let entry = &entries[entry_idx];
                 let is_selected = selected_indices.contains(&entry_idx);
 
@@ -215,11 +313,30 @@ fn show_list_rows(
                         .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
                 }
 
+                let thumb_sz = if matches!(density, Density::Compact) {
+                    20.0
+                } else {
+                    26.0
+                };
+                let thumb_rect = egui::Rect::from_center_size(
+                    pos2(rect.left() + 24.0, rect.center().y),
+                    Vec2::splat(thumb_sz),
+                );
                 let icon_rect = egui::Rect::from_center_size(
                     pos2(rect.left() + 24.0, rect.center().y),
                     Vec2::splat(17.0),
                 );
-                draw_file_kind_icon(ui.painter(), icon_rect, entry.kind, theme, 1.4);
+                draw_thumbnail_or_icon(
+                    ui,
+                    thumb_rect,
+                    icon_rect,
+                    entry,
+                    theme,
+                    1.4,
+                    thumbnails,
+                    thumb_requested,
+                    needed_thumbs,
+                );
 
                 let font = FontId::proportional(13.0);
                 let mut name_x = rect.left() + 44.0;
@@ -232,14 +349,27 @@ fn show_list_rows(
                     name_x += 12.0;
                 }
                 let max_name = (col_name_w - (name_x - rect.left()) - 6.0).max(40.0);
-                let name_color = if entry.is_hidden {
+                let name_color = if entry.is_broken_symlink {
+                    theme.danger
+                } else if entry.is_hidden {
                     theme.text_muted
                 } else {
                     theme.text_primary
                 };
-                let name_galley =
-                    ui.painter()
-                        .layout(entry.name.clone(), font.clone(), name_color, max_name);
+                let display_name = if entry.is_broken_symlink {
+                    format!("{} [Broken Link]", entry.name)
+                } else if entry.is_symlink {
+                    format!("{} ->", entry.name)
+                } else {
+                    entry.name.clone()
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    display_name,
+                    font.clone(),
+                    name_color,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(max_name);
+                let name_galley = ui.painter().layout_job(job);
                 ui.painter().galley(
                     pos2(name_x, rect.center().y - name_galley.size().y * 0.5),
                     name_galley,
@@ -352,6 +482,7 @@ fn show_list_rows(
                     selected_indices,
                     custom_pins,
                     has_clipboard,
+                    in_virtual_zip,
                     internal_drag,
                     lang,
                     theme,
@@ -371,8 +502,12 @@ fn show_grid_rows(
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
     has_clipboard: bool,
+    in_virtual_zip: bool,
     internal_drag: &mut Option<Vec<PathBuf>>,
     avail_w: f32,
+    thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
+    thumb_requested: &HashSet<PathBuf>,
+    needed_thumbs: &mut Vec<PathBuf>,
     action: &mut Option<FileViewAction>,
 ) {
     let cell_w = 114.0;
@@ -404,11 +539,25 @@ fn show_grid_rows(
                                 .rect_filled(rect, CornerRadius::same(10), theme.bg_hover);
                         }
 
+                        let thumb_rect = egui::Rect::from_center_size(
+                            pos2(rect.center().x, rect.top() + 36.0),
+                            Vec2::new(84.0, 52.0),
+                        );
                         let icon_rect = egui::Rect::from_center_size(
                             pos2(rect.center().x, rect.top() + 38.0),
                             Vec2::splat(42.0),
                         );
-                        draw_file_kind_icon(ui.painter(), icon_rect, entry.kind, theme, 1.8);
+                        draw_thumbnail_or_icon(
+                            ui,
+                            thumb_rect,
+                            icon_rect,
+                            entry,
+                            theme,
+                            1.8,
+                            thumbnails,
+                            thumb_requested,
+                            needed_thumbs,
+                        );
 
                         let name_color = if entry.is_hidden {
                             theme.text_muted
@@ -423,8 +572,12 @@ fn show_grid_rows(
                         );
                         let gx = (rect.center().x - galley.size().x * 0.5)
                             .max(rect.left() + 7.0);
-                        ui.painter()
-                            .galley(pos2(gx, rect.top() + 68.0), galley, name_color);
+                        let clip = rect.shrink2(egui::vec2(5.0, 4.0));
+                        ui.painter().with_clip_rect(clip).galley(
+                            pos2(gx, rect.top() + 68.0),
+                            galley,
+                            name_color,
+                        );
 
                         handle_item_interaction(
                             ui,
@@ -436,6 +589,7 @@ fn show_grid_rows(
                             selected_indices,
                             custom_pins,
                             has_clipboard,
+                            in_virtual_zip,
                             internal_drag,
                             lang,
                             theme,
@@ -445,6 +599,43 @@ fn show_grid_rows(
                 });
             }
         });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_thumbnail_or_icon(
+    ui: &egui::Ui,
+    thumb_rect: egui::Rect,
+    icon_rect: egui::Rect,
+    entry: &FileEntry,
+    theme: &AppTheme,
+    stroke_width: f32,
+    thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
+    thumb_requested: &HashSet<PathBuf>,
+    needed_thumbs: &mut Vec<PathBuf>,
+) {
+    if let Some(tex) = thumbnails.get(&entry.path) {
+        let tex_size = tex.resolution_vec2();
+        if tex_size.x > 0.0 && tex_size.y > 0.0 {
+            let scale = (thumb_rect.width() / tex_size.x).min(thumb_rect.height() / tex_size.y);
+            let fit = egui::Rect::from_center_size(thumb_rect.center(), tex_size * scale);
+            ui.painter().image(
+                tex.id(),
+                fit,
+                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.painter().rect_stroke(
+                fit,
+                CornerRadius::same(3),
+                Stroke::new(0.6, theme.border),
+                StrokeKind::Inside,
+            );
+            return;
+        }
+    } else if !entry.is_dir && !thumb_requested.contains(&entry.path) {
+        needed_thumbs.push(entry.path.clone());
+    }
+    draw_file_kind_icon(ui.painter(), icon_rect, entry.kind, theme, stroke_width);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -458,6 +649,7 @@ fn handle_item_interaction(
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
     has_clipboard: bool,
+    in_virtual_zip: bool,
     internal_drag: &mut Option<Vec<PathBuf>>,
     lang: Lang,
     theme: &AppTheme,
@@ -523,6 +715,13 @@ fn handle_item_interaction(
     let is_pinned = custom_pins.contains(&entry.path);
 
     resp.context_menu(|ui| {
+        if in_virtual_zip {
+            if !entry.is_dir && ui.button("Extract This File").clicked() {
+                *action = Some(FileViewAction::ContextExtractSingleZip(entry.name.clone()));
+                ui.close();
+            }
+            return;
+        }
         if ui.button(lang.open()).clicked() {
             *action = Some(FileViewAction::Open(entry.path.clone(), entry.is_dir));
             ui.close();
@@ -613,6 +812,14 @@ fn handle_item_interaction(
         });
         if ui.button(lang.properties_label()).clicked() {
             *action = Some(FileViewAction::ContextProperties(entry.path.clone()));
+            ui.close();
+        }
+        if !entry.is_dir && ui.button("Checksums (MD5 / SHA256 / BLAKE3)").clicked() {
+            *action = Some(FileViewAction::ContextComputeHashes(entry.path.clone()));
+            ui.close();
+        }
+        if ui.button("Create Symlink / Hardlink").clicked() {
+            *action = Some(FileViewAction::ContextCreateLink(entry.path.clone()));
             ui.close();
         }
         ui.separator();

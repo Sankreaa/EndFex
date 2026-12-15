@@ -1,12 +1,16 @@
 use crate::config::{AppConfig, ViewMode};
+use crate::downloads_sorter::{DownloadsAutoSorter, sort_directory_now};
 use crate::fs_ops::{
-    DiskInfo, DuplicateGroup, FileEntry, FileProperties, IndexedItem, SortState,
-    active_disk_for_path, build_file_entry, detect_git_branch, detect_onedrive_dir,
+    ConflictPolicy, DateGroup, DiskInfo, DuplicateGroup, FileConflict, FileEntry, FileHashes,
+    FileProperties, IndexedItem, SortState, active_disk_for_path, build_file_entry,
+    create_hardlink, create_symlink, detect_conflicts, detect_git_branch, detect_onedrive_dir,
     format_modified, format_size, fuzzy_score, list_disks, plan_smart_cleanup,
     read_file_properties, reformat_entries, set_file_readonly, sort_entries,
 };
 use crate::fs_worker::{FsWorker, PreviewPayload, WorkerCommand, WorkerEvent};
 use crate::i18n::Lang;
+use crate::shell_new::{NewTemplate, builtin_templates, create_from_template, discover_templates};
+use crate::thumbnails::ThumbnailLoader;
 use crate::ui::commandbar::{CommandBarAction, TypeFilter, show_command_bar};
 use crate::ui::file_view::{FileViewAction, show_file_view};
 use crate::ui::home_view::{HomeAction, show_home_view};
@@ -15,12 +19,13 @@ use crate::ui::sidebar::{SidebarAction, SidebarData, show_sidebar};
 use crate::ui::tabbar::{TabBarAction, TabDescriptor, show_tabbar, tab_title_for_path};
 use crate::ui::theme::AppTheme;
 use crate::ui::topbar::{TopbarAction, show_topbar};
+use crate::ui::tree_miller::{TreeMillerAction, show_miller_view, show_tree_view};
 use crate::ui::treemap::{TreemapAction, show_treemap};
 use crate::watcher::DirWatcher;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Frame, Id, LayerId, Margin, Order, RichText, Stroke, Vec2,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,6 +60,9 @@ enum ModalDialog {
     NewFolder {
         name: String,
     },
+    NewCustomFile {
+        name: String,
+    },
     CommandPalette {
         query: String,
         selected: usize,
@@ -72,6 +80,26 @@ enum ModalDialog {
         query: String,
         selected: usize,
     },
+    Conflict {
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        is_move: bool,
+        conflicts: Vec<FileConflict>,
+    },
+    Checksums {
+        path: PathBuf,
+        hashes: Option<FileHashes>,
+        compare_input: String,
+    },
+    CreateLink {
+        target: PathBuf,
+        link_name: String,
+        is_symlink: bool,
+    },
+    SaveWorkspace {
+        name: String,
+    },
+    Workspaces,
     QuickLook,
 }
 
@@ -92,6 +120,8 @@ struct TabState {
     primary_idx: Option<usize>,
     sort: SortState,
     type_filter: TypeFilter,
+    group_by_date: bool,
+    collapsed_groups: BTreeSet<DateGroup>,
     search_query: String,
     last_search_query: String,
     editing_path: bool,
@@ -100,11 +130,13 @@ struct TabState {
     error_message: Option<String>,
     scan_seq: u64,
     git_branch: Option<String>,
+    virtual_zip: Option<PathBuf>,
 }
 
 impl TabState {
     fn new(id: u64, path: PathBuf) -> Self {
         let git_branch = detect_git_branch(&path);
+        let is_downloads = dirs::download_dir().as_deref() == Some(path.as_path());
         Self {
             id,
             path_input: path.to_string_lossy().into_owned(),
@@ -117,6 +149,8 @@ impl TabState {
             primary_idx: None,
             sort: SortState::default(),
             type_filter: TypeFilter::All,
+            group_by_date: is_downloads,
+            collapsed_groups: BTreeSet::new(),
             search_query: String::new(),
             last_search_query: String::new(),
             editing_path: false,
@@ -124,6 +158,7 @@ impl TabState {
             error_message: None,
             scan_seq: 0,
             git_branch,
+            virtual_zip: None,
         }
     }
 
@@ -189,6 +224,16 @@ pub struct ExplorerApp {
     clipboard: Option<ClipboardState>,
     internal_drag: Option<Vec<PathBuf>>,
     undo_stack: Vec<UndoAction>,
+    redo_stack: Vec<UndoAction>,
+    expanded_dirs: BTreeSet<PathBuf>,
+    tree_cache: BTreeMap<PathBuf, Vec<FileEntry>>,
+    new_templates: Vec<NewTemplate>,
+    new_templates_rx: Option<crossbeam_channel::Receiver<Vec<NewTemplate>>>,
+    downloads_sorter: DownloadsAutoSorter,
+    thumb_loader: ThumbnailLoader,
+    thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
+    thumb_requested: HashSet<PathBuf>,
+    thumb_order: VecDeque<PathBuf>,
     modal: Option<ModalDialog>,
 }
 
@@ -228,6 +273,32 @@ impl ExplorerApp {
         let active_tab = config.saved_active_tab.min(tabs.len() - 1);
         let active_tab_id = tabs[active_tab].id;
 
+        let mut split_pane = None;
+        let mut split_id = None;
+        if let Some(sp_path) = &config.saved_split_path
+            && sp_path.is_dir()
+        {
+            split_pane = Some(TabState::new(next_id, sp_path.clone()));
+            split_id = Some(next_id);
+            next_id += 1;
+        }
+
+        let downloads_sorter = DownloadsAutoSorter::spawn(
+            cc.egui_ctx.clone(),
+            dirs::download_dir(),
+            config.auto_sort_downloads,
+            lang,
+        );
+        let thumb_loader = ThumbnailLoader::spawn(cc.egui_ctx.clone());
+
+        let (tmpl_tx, tmpl_rx) = crossbeam_channel::bounded(1);
+        let ctx_clone = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let discovered = discover_templates();
+            let _ = tmpl_tx.send(discovered);
+            ctx_clone.request_repaint();
+        });
+
         let mut app = Self {
             config,
             theme,
@@ -240,7 +311,7 @@ impl ExplorerApp {
             username,
             tabs,
             active_tab,
-            split_pane: None,
+            split_pane,
             active_pane: ActivePane::Primary,
             next_tab_id: next_id,
             focus_search: false,
@@ -254,9 +325,22 @@ impl ExplorerApp {
             clipboard: None,
             internal_drag: None,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            expanded_dirs: BTreeSet::new(),
+            tree_cache: BTreeMap::new(),
+            new_templates: builtin_templates(),
+            new_templates_rx: Some(tmpl_rx),
+            downloads_sorter,
+            thumb_loader,
+            thumb_textures: HashMap::new(),
+            thumb_requested: HashSet::new(),
+            thumb_order: VecDeque::new(),
             modal: None,
         };
         app.request_scan_by_id(active_tab_id);
+        if let Some(sid) = split_id {
+            app.request_scan_by_id(sid);
+        }
         app
     }
 
@@ -299,22 +383,37 @@ impl ExplorerApp {
     fn save_tab_session(&mut self) {
         self.config.saved_tabs = self.tabs.iter().map(|t| t.current_path.clone()).collect();
         self.config.saved_active_tab = self.active_tab;
+        self.config.saved_split_path = self.split_pane.as_ref().map(|s| s.current_path.clone());
         self.config.save();
     }
 
-    fn execute_drop_into(&mut self, sources: Vec<PathBuf>, target_dir: PathBuf, is_copy: bool) {
+    fn start_paste_or_conflict(&mut self, sources: Vec<PathBuf>, target_dir: PathBuf, is_move: bool) {
         let filtered: Vec<PathBuf> = sources
             .into_iter()
-            .filter(|s| s != &target_dir && s.parent() != Some(target_dir.as_path()))
+            .filter(|s| s != &target_dir && (!is_move || s.parent() != Some(target_dir.as_path())))
             .collect();
         if filtered.is_empty() {
             return;
         }
-        self.worker.send(WorkerCommand::Paste {
-            sources: filtered,
-            target_dir,
-            is_move: !is_copy,
-        });
+        let conflicts = detect_conflicts(&filtered, &target_dir);
+        if conflicts.is_empty() {
+            self.worker.send(WorkerCommand::Paste {
+                sources: filtered,
+                target_dir,
+                is_move,
+            });
+        } else {
+            self.modal = Some(ModalDialog::Conflict {
+                sources: filtered,
+                target_dir,
+                is_move,
+                conflicts,
+            });
+        }
+    }
+
+    fn execute_drop_into(&mut self, sources: Vec<PathBuf>, target_dir: PathBuf, is_copy: bool) {
+        self.start_paste_or_conflict(sources, target_dir, !is_copy);
     }
 
     fn open_new_tab(&mut self, path: PathBuf) {
@@ -381,6 +480,7 @@ impl ExplorerApp {
             self.active_pane = ActivePane::Secondary;
             self.request_scan_by_id(id);
         }
+        self.save_tab_session();
     }
 
     fn navigate_to(&mut self, target: PathBuf, record_history: bool) {
@@ -395,6 +495,9 @@ impl ExplorerApp {
                 tab.history_forward.clear();
             }
             tab.current_path = target.clone();
+            tab.virtual_zip = None;
+            tab.group_by_date = dirs::download_dir().as_deref() == Some(target.as_path());
+            tab.collapsed_groups.clear();
             tab.path_input = target.to_string_lossy().into_owned();
             tab.editing_path = false;
             tab.selected_indices.clear();
@@ -404,10 +507,32 @@ impl ExplorerApp {
             tab.git_branch = detect_git_branch(&target);
             tab.id
         };
+        self.tree_cache.clear();
         self.preview_for_path = None;
         self.preview_content = PreviewContent::None;
         self.request_scan_by_id(id);
         self.save_tab_session();
+    }
+
+    fn open_virtual_zip(&mut self, zip_path: PathBuf) {
+        let lang = self.lang;
+        let id = {
+            let tab = self.pane_mut();
+            tab.virtual_zip = Some(zip_path.clone());
+            tab.scan_seq += 1;
+            tab.loading = true;
+            tab.selected_indices.clear();
+            tab.primary_idx = None;
+            tab.path_input = zip_path.to_string_lossy().into_owned();
+            tab.id
+        };
+        let seq = self.pane().scan_seq;
+        self.worker.send(WorkerCommand::ScanZip {
+            tab_id: id,
+            request_id: seq,
+            zip_path,
+            lang,
+        });
     }
 
     fn show_tagged_virtual_view(&mut self, tag_key: &str) {
@@ -450,9 +575,46 @@ impl ExplorerApp {
     }
 
     fn go_up(&mut self) {
+        if self.pane().virtual_zip.is_some() {
+            let parent = self.pane().current_path.clone();
+            self.navigate_to(parent, false);
+            return;
+        }
         if let Some(parent) = self.pane().current_path.parent().map(Path::to_path_buf) {
             self.navigate_to(parent, true);
         }
+    }
+
+    fn jump_back_to(&mut self, idx: usize) {
+        let cur = self.pane().current_path.clone();
+        let target = {
+            let back = &mut self.pane_mut().history_back;
+            if idx >= back.len() {
+                return;
+            }
+            let target = back.remove(idx);
+            let tail: Vec<PathBuf> = back.drain(idx..).collect();
+            self.pane_mut().history_forward.push(cur);
+            self.pane_mut().history_forward.extend(tail.into_iter().rev());
+            target
+        };
+        self.navigate_to(target, false);
+    }
+
+    fn jump_forward_to(&mut self, idx: usize) {
+        let cur = self.pane().current_path.clone();
+        let target = {
+            let fwd = &mut self.pane_mut().history_forward;
+            if idx >= fwd.len() {
+                return;
+            }
+            let target = fwd.remove(idx);
+            let tail: Vec<PathBuf> = fwd.drain(idx..).collect();
+            self.pane_mut().history_back.push(cur);
+            self.pane_mut().history_back.extend(tail.into_iter().rev());
+            target
+        };
+        self.navigate_to(target, false);
     }
 
     fn request_scan_by_id(&mut self, tab_id: u64) {
@@ -566,8 +728,17 @@ impl ExplorerApp {
     }
 
     fn open_item(&mut self, path: PathBuf, is_dir: bool) {
+        if self.pane().virtual_zip.is_some() {
+            return;
+        }
         if is_dir {
             self.navigate_to(path, true);
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        {
+            self.open_virtual_zip(path);
         } else if let Err(e) = opener::open(&path) {
             self.set_toast(format!("{e}"));
         }
@@ -618,6 +789,7 @@ impl ExplorerApp {
             Lang::Id => "id".to_owned(),
         });
         self.config.save();
+        self.downloads_sorter.set_lang(self.lang);
         self.sidebar_data = SidebarData::detect(detect_onedrive_dir(), self.lang);
         for tab in &mut self.tabs {
             reformat_entries(&mut tab.entries, self.lang);
@@ -661,7 +833,9 @@ impl ExplorerApp {
     fn cycle_view_mode(&mut self) {
         self.config.view_mode = match self.config.view_mode {
             ViewMode::List => ViewMode::Grid,
-            ViewMode::Grid => {
+            ViewMode::Grid => ViewMode::Tree,
+            ViewMode::Tree => ViewMode::Miller,
+            ViewMode::Miller => {
                 self.trigger_folder_sizes();
                 ViewMode::Treemap
             }
@@ -737,6 +911,7 @@ impl ExplorerApp {
             return;
         };
         let refresh_dir = self.pane().current_path.clone();
+        self.redo_stack.push(act.clone());
         match act {
             UndoAction::Rename { from, to } => {
                 self.worker.send(WorkerCommand::Rename {
@@ -762,6 +937,61 @@ impl ExplorerApp {
         }
     }
 
+    fn trigger_redo(&mut self) {
+        let Some(act) = self.redo_stack.pop() else {
+            self.set_toast("Nothing to redo");
+            return;
+        };
+        let refresh_dir = self.pane().current_path.clone();
+        self.undo_stack.push(act.clone());
+        match act {
+            UndoAction::Rename { from, to } => {
+                self.worker.send(WorkerCommand::Rename {
+                    from,
+                    to,
+                    refresh_dir,
+                });
+            }
+            UndoAction::BulkRename { pairs } => {
+                self.worker.send(WorkerCommand::BulkRename { pairs, refresh_dir });
+            }
+            UndoAction::Moves { moves } => {
+                self.worker.send(WorkerCommand::ExecuteMoves { moves, refresh_dir });
+            }
+        }
+    }
+
+    fn open_checksums_for(&mut self, path: PathBuf) {
+        self.modal = Some(ModalDialog::Checksums {
+            path: path.clone(),
+            hashes: None,
+            compare_input: String::new(),
+        });
+        self.worker.send(WorkerCommand::ComputeAllHashes { path });
+    }
+
+    fn apply_workspace(&mut self, name: &str) {
+        let Some(paths) = self.config.workspaces.get(name).cloned() else {
+            return;
+        };
+        let valid: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_dir()).collect();
+        if valid.is_empty() {
+            return;
+        }
+        self.tabs.clear();
+        for p in valid {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs.push(TabState::new(id, p));
+        }
+        self.active_tab = 0;
+        self.active_pane = ActivePane::Primary;
+        let id = self.tabs[0].id;
+        self.request_scan_by_id(id);
+        self.save_tab_session();
+        self.set_toast(format!("Workspace: {name}"));
+    }
+
     fn selected_paths_in_active_pane(&self) -> Vec<PathBuf> {
         let tab = self.pane();
         tab.selected_indices
@@ -783,7 +1013,9 @@ impl ExplorerApp {
                     let Some(tab) = self.find_tab_by_id_mut(tab_id) else {
                         continue;
                     };
-                    if request_id != tab.scan_seq || path != tab.current_path {
+                    if request_id != tab.scan_seq
+                        || (path != tab.current_path && tab.virtual_zip.as_ref() != Some(&path))
+                    {
                         continue;
                     }
                     tab.loading = false;
@@ -805,22 +1037,24 @@ impl ExplorerApp {
                             }
                             tab.primary_idx = tab.selected_indices.iter().next().copied();
 
-                            // Automatically compute folder sizes in background for all folders
-                            let folders: Vec<PathBuf> = tab
-                                .entries
-                                .iter()
-                                .filter(|e| e.is_dir)
-                                .map(|e| e.path.clone())
-                                .collect();
-                            if !folders.is_empty() {
-                                let seq = tab.scan_seq;
-                                let dir = tab.current_path.clone();
-                                self.worker.send(WorkerCommand::ComputeFolderSizes {
-                                    tab_id,
-                                    request_id: seq,
-                                    dir,
-                                    folders,
-                                });
+                            // Automatically compute folder sizes in background for real-time WizTree-style bars
+                            if tab.virtual_zip.is_none() {
+                                let folders: Vec<PathBuf> = tab
+                                    .entries
+                                    .iter()
+                                    .filter(|e| e.is_dir)
+                                    .map(|e| e.path.clone())
+                                    .collect();
+                                if !folders.is_empty() {
+                                    let seq = tab.scan_seq;
+                                    let dir = tab.current_path.clone();
+                                    self.worker.send(WorkerCommand::ComputeFolderSizes {
+                                        tab_id,
+                                        request_id: seq,
+                                        dir,
+                                        folders,
+                                    });
+                                }
                             }
                         }
                         Err(err) => {
@@ -926,14 +1160,22 @@ impl ExplorerApp {
                         PreviewPayload::None => PreviewContent::None,
                     };
                 }
-                WorkerEvent::Sha256Computed { result } => match result {
-                    Ok(hash) => {
-                        ctx.copy_text(hash.clone());
-                        let short: String = hash.chars().take(16).collect();
-                        self.set_toast(format!("SHA-256 copied: {short}..."));
+                WorkerEvent::AllHashesComputed { path, result } => {
+                    match result {
+                        Ok(hashes) => {
+                            if let Some(ModalDialog::Checksums {
+                                path: mp,
+                                hashes: mh,
+                                ..
+                            }) = &mut self.modal
+                                && *mp == path
+                            {
+                                *mh = Some(hashes);
+                            }
+                        }
+                        Err(e) => self.set_toast(e),
                     }
-                    Err(e) => self.set_toast(e),
-                },
+                }
                 WorkerEvent::OpCompleted {
                     message,
                     error,
@@ -961,8 +1203,70 @@ impl ExplorerApp {
         }
 
         if self.watcher.poll_should_refresh() && !self.pane().loading {
+            let dir = self.pane().current_path.clone();
+            self.invalidate_thumbnails_in(&dir);
             let id = self.pane().id;
             self.request_scan_by_id(id);
+        }
+
+        while let Some(ev) = self.downloads_sorter.try_recv() {
+            self.set_toast(self.lang.download_sorted_toast(&ev.file_name, ev.bucket));
+            if let Some(dl_dir) = self.downloads_sorter.downloads_dir().cloned() {
+                self.invalidate_thumbnails_in(&dl_dir);
+                self.refresh_tabs_at(&dl_dir);
+            }
+        }
+
+        while let Some(res) = self.thumb_loader.try_recv() {
+            if let Some((w, h, rgba)) = res.rgba {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                let name = format!("thumb_{}", res.path.display());
+                let tex = ctx.load_texture(name, img, egui::TextureOptions::LINEAR);
+                if self.thumb_textures.insert(res.path.clone(), tex).is_none() {
+                    self.thumb_order.push_back(res.path);
+                }
+                while self.thumb_order.len() > 300 {
+                    if let Some(oldest) = self.thumb_order.pop_front() {
+                        self.thumb_textures.remove(&oldest);
+                        self.thumb_requested.remove(&oldest);
+                    }
+                }
+            }
+        }
+    }
+
+    fn invalidate_thumbnails_in(&mut self, dir: &Path) {
+        self.thumb_textures.retain(|p, _| p.parent() != Some(dir));
+        self.thumb_requested.retain(|p| p.parent() != Some(dir));
+    }
+
+    fn refresh_tabs_at(&mut self, dir: &Path) {
+        let mut ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.current_path == dir)
+            .map(|t| t.id)
+            .collect();
+        if let Some(sp) = &self.split_pane
+            && sp.current_path == dir
+        {
+            ids.push(sp.id);
+        }
+        for id in ids {
+            self.request_scan_by_id(id);
+        }
+    }
+
+    fn queue_needed_thumbnails(&mut self, paths: Vec<PathBuf>) {
+        for p in paths {
+            if self.thumb_requested.contains(&p) {
+                continue;
+            }
+            if self.thumb_loader.request(p.clone()) {
+                self.thumb_requested.insert(p);
+            } else {
+                break;
+            }
         }
     }
 
@@ -1060,7 +1364,15 @@ impl ExplorerApp {
         }
 
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
-            self.trigger_undo();
+            if ctx.input(|i| i.modifiers.shift) {
+                self.trigger_redo();
+            } else {
+                self.trigger_undo();
+            }
+            return;
+        }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
+            self.trigger_redo();
             return;
         }
 
@@ -1201,11 +1513,8 @@ impl ExplorerApp {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V))
             && let Some(cb) = self.clipboard.clone()
         {
-            self.worker.send(WorkerCommand::Paste {
-                sources: cb.paths,
-                target_dir: self.pane().current_path.clone(),
-                is_move: cb.is_move,
-            });
+            let target_dir = self.pane().current_path.clone();
+            self.start_paste_or_conflict(cb.paths, target_dir, cb.is_move);
             if cb.is_move {
                 self.clipboard = None;
             }
@@ -1225,6 +1534,256 @@ impl ExplorerApp {
         let mut keep_open = true;
 
         match &mut modal {
+            ModalDialog::Conflict {
+                sources,
+                target_dir,
+                is_move,
+                conflicts,
+            } => {
+                egui::Window::new("File Conflict")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.label(format!(
+                            "{} conflicting item(s) in {}",
+                            conflicts.len(),
+                            target_dir.display()
+                        ));
+                        ui.separator();
+                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            for c in conflicts.iter().take(10) {
+                                let name = c.dest.file_name().unwrap_or_default().to_string_lossy();
+                                ui.label(RichText::new(name.as_ref()).strong());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Source: {} · {}   |   Existing: {} · {}",
+                                        format_size(c.src_size, self.lang),
+                                        format_modified(c.src_modified, self.lang),
+                                        format_size(c.dst_size, self.lang),
+                                        format_modified(c.dst_modified, self.lang),
+                                    ))
+                                    .size(11.5)
+                                    .color(self.theme.text_secondary),
+                                );
+                                ui.add_space(4.0);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            for (lbl, pol) in [
+                                ("Overwrite", ConflictPolicy::Overwrite),
+                                ("Skip", ConflictPolicy::Skip),
+                                ("Keep Both", ConflictPolicy::KeepBoth),
+                                ("If Newer", ConflictPolicy::OverwriteIfNewer),
+                            ] {
+                                if ui.button(lbl).clicked() {
+                                    self.worker.send(WorkerCommand::PasteWithPolicy {
+                                        sources: sources.clone(),
+                                        target_dir: target_dir.clone(),
+                                        is_move: *is_move,
+                                        policy: pol,
+                                    });
+                                    keep_open = false;
+                                }
+                            }
+                            if ui.button(self.lang.cancel()).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ModalDialog::Checksums {
+                path,
+                hashes,
+                compare_input,
+            } => {
+                egui::Window::new("File Checksums")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(480.0);
+                        ui.label(
+                            RichText::new(path.file_name().unwrap_or_default().to_string_lossy())
+                                .strong(),
+                        );
+                        ui.separator();
+                        if let Some(h) = hashes {
+                            for (lbl, val) in [
+                                ("MD5", &h.md5),
+                                ("SHA-256", &h.sha256),
+                                ("BLAKE3", &h.blake3),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(lbl).strong().size(12.0));
+                                    ui.label(RichText::new(val).monospace().size(11.0));
+                                    if ui.small_button("Copy").clicked() {
+                                        ctx.copy_text(val.clone());
+                                        self.set_toast(format!("{lbl} copied"));
+                                    }
+                                });
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Compare:");
+                                ui.text_edit_singleline(compare_input);
+                            });
+                            let cmp = compare_input.trim().to_ascii_lowercase();
+                            if !cmp.is_empty() {
+                                let matched = cmp == h.md5 || cmp == h.sha256 || cmp == h.blake3;
+                                if matched {
+                                    ui.label(
+                                        RichText::new("MATCH")
+                                            .strong()
+                                            .color(Color32::from_rgb(0x22, 0xc5, 0x5e)),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("MISMATCH")
+                                            .strong()
+                                            .color(self.theme.danger),
+                                    );
+                                }
+                            }
+                        } else {
+                            ui.spinner();
+                            ui.label("Computing MD5 / SHA-256 / BLAKE3...");
+                        }
+                        ui.add_space(8.0);
+                        if ui.button(self.lang.close_label()).clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            keep_open = false;
+                        }
+                    });
+            }
+            ModalDialog::CreateLink {
+                target,
+                link_name,
+                is_symlink,
+            } => {
+                egui::Window::new("Create Symlink / Hardlink")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(360.0);
+                        ui.label(format!("Target: {}", target.display()));
+                        ui.horizontal(|ui| {
+                            ui.label("Link name:");
+                            ui.text_edit_singleline(link_name);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.radio_value(is_symlink, true, "Symbolic Link");
+                            ui.radio_value(is_symlink, false, "Hard Link (files)");
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(self.lang.save()).clicked()
+                                && !link_name.trim().is_empty()
+                            {
+                                let link_path =
+                                    self.pane().current_path.join(link_name.trim());
+                                let res = if *is_symlink {
+                                    create_symlink(target, &link_path)
+                                } else {
+                                    create_hardlink(target, &link_path)
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        self.set_toast("Link created");
+                                        let id = self.pane().id;
+                                        self.request_scan_by_id(id);
+                                    }
+                                    Err(e) => self.set_toast(format!("Link error: {e}")),
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(self.lang.cancel()).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ModalDialog::SaveWorkspace { name } => {
+                egui::Window::new("Save Workspace")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(300.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            ui.text_edit_singleline(name);
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(self.lang.save()).clicked() && !name.trim().is_empty() {
+                                let paths: Vec<PathBuf> =
+                                    self.tabs.iter().map(|t| t.current_path.clone()).collect();
+                                self.config
+                                    .workspaces
+                                    .insert(name.trim().to_owned(), paths);
+                                self.config.save();
+                                self.set_toast(format!("Saved workspace '{}'", name.trim()));
+                                keep_open = false;
+                            }
+                            if ui.button(self.lang.cancel()).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ModalDialog::Workspaces => {
+                egui::Window::new("Workspaces / Profiles")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(340.0);
+                        if self.config.workspaces.is_empty() {
+                            ui.label("No saved workspaces yet.");
+                        } else {
+                            let names: Vec<String> =
+                                self.config.workspaces.keys().cloned().collect();
+                            for ws in names {
+                                let count = self
+                                    .config
+                                    .workspaces
+                                    .get(&ws)
+                                    .map(|v| v.len())
+                                    .unwrap_or(0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button(format!("{ws} ({count} tabs)"))
+                                        .clicked()
+                                    {
+                                        self.apply_workspace(&ws);
+                                        keep_open = false;
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        self.config.workspaces.remove(&ws);
+                                        self.config.save();
+                                    }
+                                });
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if ui.button(self.lang.close_label()).clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            keep_open = false;
+                        }
+                    });
+            }
             ModalDialog::QuickLook => {
                 let entry = self
                     .pane()
@@ -1768,9 +2327,12 @@ impl ExplorerApp {
                         }
                     });
             }
-            ModalDialog::Rename { .. } | ModalDialog::NewFolder { .. } => {
+            ModalDialog::Rename { .. }
+            | ModalDialog::NewFolder { .. }
+            | ModalDialog::NewCustomFile { .. } => {
                 let title = match &modal {
                     ModalDialog::Rename { .. } => self.lang.rename_title(),
+                    ModalDialog::NewCustomFile { .. } => self.lang.new_custom_file_title(),
                     _ => self.lang.new_folder_title(),
                 };
                 egui::Window::new(title)
@@ -1781,7 +2343,8 @@ impl ExplorerApp {
                         ui.set_min_width(300.0);
                         let text = match &mut modal {
                             ModalDialog::Rename { new_name, .. } => new_name,
-                            ModalDialog::NewFolder { name } => name,
+                            ModalDialog::NewFolder { name }
+                            | ModalDialog::NewCustomFile { name } => name,
                             _ => unreachable!(),
                         };
                         let resp = ui.add(
@@ -1824,6 +2387,28 @@ impl ExplorerApp {
                                             parent: refresh_dir,
                                             name: name.trim().to_owned(),
                                         });
+                                    }
+                                    ModalDialog::NewCustomFile { name } => {
+                                        let trimmed = name.trim();
+                                        let file_only = Path::new(trimmed)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(trimmed);
+                                        let target = crate::fs_ops::unique_destination(
+                                            &refresh_dir,
+                                            file_only,
+                                        );
+                                        if let Err(e) = fs::write(&target, "") {
+                                            self.set_toast(format!("{e}"));
+                                        } else {
+                                            let created_name = target
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| file_only.to_owned());
+                                            self.set_toast(self.lang.created_toast(&created_name));
+                                            let id = self.pane().id;
+                                            self.request_scan_by_id(id);
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -1982,6 +2567,34 @@ impl ExplorerApp {
                     target_dir: self.pane().current_path.clone(),
                 });
             }
+            FileViewAction::ContextExtractSingleZip(entry_name) => {
+                if let Some(zip_path) = self.pane().virtual_zip.clone() {
+                    let target_dir = zip_path
+                        .parent()
+                        .unwrap_or(&self.pane().current_path)
+                        .to_path_buf();
+                    self.worker.send(WorkerCommand::ExtractZipEntry {
+                        zip_path,
+                        entry_name,
+                        target_dir,
+                    });
+                }
+            }
+            FileViewAction::ContextComputeHashes(p) => {
+                self.open_checksums_for(p);
+            }
+            FileViewAction::ContextCreateLink(p) => {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("link")
+                    .to_owned();
+                self.modal = Some(ModalDialog::CreateLink {
+                    target: p,
+                    link_name: format!("{name}_link"),
+                    is_symlink: true,
+                });
+            }
             FileViewAction::DropInto {
                 sources,
                 target_dir,
@@ -2000,6 +2613,12 @@ impl ExplorerApp {
 impl eframe::App for ExplorerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(rx) = &self.new_templates_rx
+            && let Ok(list) = rx.try_recv()
+        {
+            self.new_templates = list;
+            self.new_templates_rx = None;
+        }
         self.poll_worker_and_watcher(&ctx);
         self.handle_shortcuts(&ctx);
 
@@ -2075,16 +2694,14 @@ impl eframe::App for ExplorerApp {
                         }
                         _ => &mut self.tabs[self.active_tab],
                     };
-                    let can_back = !tab.history_back.is_empty();
-                    let can_forward = !tab.history_forward.is_empty();
-                    let can_up = tab.current_path.parent().is_some();
+                    let can_up = tab.virtual_zip.is_some() || tab.current_path.parent().is_some();
                     let act = show_topbar(
                         ui,
                         &self.theme,
                         lang,
-                        &tab.current_path,
-                        can_back,
-                        can_forward,
+                        tab.virtual_zip.as_deref().unwrap_or(&tab.current_path),
+                        &tab.history_back,
+                        &tab.history_forward,
                         can_up,
                         tab.editing_path,
                         &mut tab.path_input,
@@ -2099,6 +2716,8 @@ impl eframe::App for ExplorerApp {
                     match act {
                         TopbarAction::Back => self.go_back(),
                         TopbarAction::Forward => self.go_forward(),
+                        TopbarAction::JumpBack(i) => self.jump_back_to(i),
+                        TopbarAction::JumpForward(i) => self.jump_forward_to(i),
                         TopbarAction::Up => self.go_up(),
                         TopbarAction::Navigate(p) => self.navigate_to(p, true),
                         TopbarAction::StartEditPath => {
@@ -2157,6 +2776,7 @@ impl eframe::App for ExplorerApp {
                 let has_sel = !self.pane().selected_indices.is_empty();
                 let has_cb = self.clipboard.is_some();
                 let sort = self.pane().sort;
+                let group_by_date = self.pane().group_by_date;
                 let type_filter = self.pane().type_filter;
                 if let Some(act) = show_command_bar(
                     ui,
@@ -2165,12 +2785,14 @@ impl eframe::App for ExplorerApp {
                     has_sel,
                     has_cb,
                     sort,
+                    group_by_date,
                     self.config.view_mode,
                     self.config.resolved_density(),
                     self.split_pane.is_some(),
                     self.config.show_preview,
                     type_filter,
                     self.config.show_hidden,
+                    &self.new_templates,
                 ) {
                     match act {
                         CommandBarAction::NewFolder => {
@@ -2178,21 +2800,27 @@ impl eframe::App for ExplorerApp {
                                 name: self.lang.default_new_folder().to_owned(),
                             });
                         }
-                        CommandBarAction::NewTextFile => {
-                            let base = match self.lang {
-                                Lang::En => "New Text Document.txt",
-                                Lang::Id => "Dokumen Teks Baru.txt",
-                            };
-                            let target = crate::fs_ops::unique_destination(
-                                &self.pane().current_path,
-                                base,
-                            );
-                            if let Err(e) = fs::write(&target, "") {
-                                self.set_toast(format!("{e}"));
-                            } else {
-                                let id = self.pane().id;
-                                self.request_scan_by_id(id);
+                        CommandBarAction::NewFromTemplate(idx) => {
+                            if let Some(tmpl) = self.new_templates.get(idx).cloned() {
+                                let dir = self.pane().current_path.clone();
+                                match create_from_template(&dir, &tmpl, self.lang) {
+                                    Ok(dest) => {
+                                        let created_name = dest
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| tmpl.label.clone());
+                                        self.set_toast(self.lang.created_toast(&created_name));
+                                        let id = self.pane().id;
+                                        self.request_scan_by_id(id);
+                                    }
+                                    Err(e) => self.set_toast(format!("{e}")),
+                                }
                             }
+                        }
+                        CommandBarAction::NewCustomFile => {
+                            self.modal = Some(ModalDialog::NewCustomFile {
+                                name: self.lang.default_new_custom_file().to_owned(),
+                            });
                         }
                         CommandBarAction::Cut => {
                             let paths = self.selected_paths_in_active_pane();
@@ -2271,6 +2899,10 @@ impl eframe::App for ExplorerApp {
                             sort_entries(&mut tab.entries, tab.sort);
                             tab.rebuild_filter(show_hidden);
                         }
+                        CommandBarAction::ToggleGroupByDate => {
+                            let tab = self.pane_mut();
+                            tab.group_by_date = !tab.group_by_date;
+                        }
                         CommandBarAction::SetView(vm) => {
                             if vm == ViewMode::Treemap {
                                 self.trigger_folder_sizes();
@@ -2299,6 +2931,29 @@ impl eframe::App for ExplorerApp {
                         CommandBarAction::GlobalSearch => self.open_global_search(),
                         CommandBarAction::FolderSizes => self.trigger_folder_sizes(),
                         CommandBarAction::Undo => self.trigger_undo(),
+                        CommandBarAction::Redo => self.trigger_redo(),
+                        CommandBarAction::SaveWorkspace => {
+                            self.modal = Some(ModalDialog::SaveWorkspace {
+                                name: "Workspace 1".to_owned(),
+                            });
+                        }
+                        CommandBarAction::ManageWorkspaces => {
+                            self.modal = Some(ModalDialog::Workspaces);
+                        }
+                        CommandBarAction::CreateLink => {
+                            if let Some(entry) = self
+                                .pane()
+                                .primary_idx
+                                .and_then(|i| self.pane().entries.get(i))
+                                .cloned()
+                            {
+                                self.modal = Some(ModalDialog::CreateLink {
+                                    target: entry.path,
+                                    link_name: format!("{}_link", entry.name),
+                                    is_symlink: true,
+                                });
+                            }
+                        }
                         CommandBarAction::CommandPalette => {
                             self.modal = Some(ModalDialog::CommandPalette {
                                 query: String::new(),
@@ -2346,22 +3001,6 @@ impl eframe::App for ExplorerApp {
                         ui.label(RichText::new("·").color(self.theme.text_muted));
                         ui.label(RichText::new(msg).size(12.0).color(self.theme.accent));
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mode_label = match self.theme.mode {
-                            crate::ui::theme::ThemeMode::Light => self.lang.dark_mode(),
-                            crate::ui::theme::ThemeMode::Dark => self.lang.light_mode(),
-                        };
-                        if status_btn(ui, &self.theme, mode_label, false) {
-                            self.toggle_theme(&ctx);
-                        }
-                        if status_btn(ui, &self.theme, self.config.accent.name(), false) {
-                            self.cycle_accent(&ctx);
-                        }
-                        if status_btn(ui, &self.theme, self.lang.code(), false) {
-                            self.toggle_language();
-                        }
-                    });
                 });
             });
 
@@ -2387,6 +3026,7 @@ impl eframe::App for ExplorerApp {
                     &self.disks,
                     active_disk,
                     &cur_path,
+                    self.config.auto_sort_downloads,
                     &mut self.internal_drag,
                 ) {
                     match act {
@@ -2396,6 +3036,24 @@ impl eframe::App for ExplorerApp {
                             self.config.save();
                         }
                         SidebarAction::FilterTag(key) => self.show_tagged_virtual_view(&key),
+                        SidebarAction::ToggleAutoSortDownloads => {
+                            self.config.auto_sort_downloads = !self.config.auto_sort_downloads;
+                            self.config.save();
+                            self.downloads_sorter
+                                .set_enabled(self.config.auto_sort_downloads);
+                            self.set_toast(
+                                self.lang
+                                    .auto_sort_downloads_label(self.config.auto_sort_downloads),
+                            );
+                        }
+                        SidebarAction::SortDownloadsNow => {
+                            if let Some(dl_dir) = self.downloads_sorter.downloads_dir().cloned() {
+                                let moved = sort_directory_now(&dl_dir, self.lang);
+                                self.set_toast(self.lang.downloads_sorted_count_toast(moved.len()));
+                                self.invalidate_thumbnails_in(&dl_dir);
+                                self.refresh_tabs_at(&dl_dir);
+                            }
+                        }
                         SidebarAction::DropInto {
                             sources,
                             target_dir,
@@ -2445,8 +3103,8 @@ impl eframe::App for ExplorerApp {
                             PreviewAction::RevealInExplorer(p) => {
                                 self.reveal_in_os_explorer(&p);
                             }
-                            PreviewAction::ComputeSha256(p) => {
-                                self.worker.send(WorkerCommand::ComputeSha256 { path: p });
+                            PreviewAction::ComputeAllHashes(p) => {
+                                self.open_checksums_for(p);
                             }
                         }
                     }
@@ -2469,7 +3127,47 @@ impl eframe::App for ExplorerApp {
                 {
                     self.open_item(p, is_dir);
                 }
-            } else if self.split_pane.is_some() {
+            } else if view_mode == ViewMode::Tree {
+                let tab = &self.tabs[self.active_tab];
+                if let Some(act) = show_tree_view(
+                    ui,
+                    &self.theme,
+                    self.lang,
+                    &tab.entries,
+                    &tab.visible_indices,
+                    &tab.selected_indices,
+                    &mut self.expanded_dirs,
+                    &mut self.tree_cache,
+                    tab.sort,
+                    show_hidden,
+                ) {
+                    match act {
+                        TreeMillerAction::SelectEntry(idx) => self.select_single(&ctx, idx),
+                        TreeMillerAction::OpenPath(p, is_dir) => self.open_item(p, is_dir),
+                    }
+                }
+            } else if view_mode == ViewMode::Miller {
+                let tab = &self.tabs[self.active_tab];
+                if let Some(act) = show_miller_view(
+                    ui,
+                    &self.theme,
+                    self.lang,
+                    &tab.current_path,
+                    &tab.entries,
+                    &tab.visible_indices,
+                    tab.primary_idx,
+                    &mut self.tree_cache,
+                    tab.sort,
+                    show_hidden,
+                ) {
+                    match act {
+                        TreeMillerAction::SelectEntry(idx) => self.select_single(&ctx, idx),
+                        TreeMillerAction::OpenPath(p, is_dir) => self.open_item(p, is_dir),
+                    }
+                }
+            } else {
+                let mut needed_thumbs = Vec::new();
+                if self.split_pane.is_some() {
                 let total_w = ui.available_width();
                 let pane_w = ((total_w - 10.0) * 0.5).max(160.0);
                 let pane_h = ui.available_height();
@@ -2491,7 +3189,7 @@ impl eframe::App for ExplorerApp {
                         .show(ui, |ui| {
                             ui.set_width(pane_w - 8.0);
                             ui.set_height(pane_h - 8.0);
-                            let tab = &self.tabs[self.active_tab];
+                            let tab = &mut self.tabs[self.active_tab];
                             primary_act = show_file_view(
                                 ui,
                                 &self.theme,
@@ -2508,7 +3206,13 @@ impl eframe::App for ExplorerApp {
                                 tab.loading,
                                 tab.error_message.as_deref(),
                                 has_cb,
+                                tab.virtual_zip.is_some(),
+                                tab.group_by_date,
+                                &mut tab.collapsed_groups,
                                 &mut self.internal_drag,
+                                &self.thumb_textures,
+                                &self.thumb_requested,
+                                &mut needed_thumbs,
                             );
                             if let Some(sources) = self.internal_drag.as_ref()
                                 && self.active_pane == ActivePane::Secondary
@@ -2542,7 +3246,7 @@ impl eframe::App for ExplorerApp {
                         .show(ui, |ui| {
                             ui.set_width(pane_w - 8.0);
                             ui.set_height(pane_h - 8.0);
-                            if let Some(tab) = &self.split_pane {
+                            if let Some(tab) = &mut self.split_pane {
                                 secondary_act = show_file_view(
                                     ui,
                                     &self.theme,
@@ -2559,7 +3263,13 @@ impl eframe::App for ExplorerApp {
                                     tab.loading,
                                     tab.error_message.as_deref(),
                                     has_cb,
+                                    tab.virtual_zip.is_some(),
+                                    tab.group_by_date,
+                                    &mut tab.collapsed_groups,
                                     &mut self.internal_drag,
+                                    &self.thumb_textures,
+                                    &self.thumb_requested,
+                                    &mut needed_thumbs,
                                 );
                                 if let Some(sources) = self.internal_drag.as_ref()
                                     && self.active_pane == ActivePane::Primary
@@ -2593,7 +3303,7 @@ impl eframe::App for ExplorerApp {
                     self.handle_file_view_action(&ctx, act, ActivePane::Secondary);
                 }
             } else {
-                let tab = &self.tabs[self.active_tab];
+                let tab = &mut self.tabs[self.active_tab];
                 let is_home_dashboard = self.home_dir.as_deref() == Some(tab.current_path.as_path())
                     && tab.search_query.trim().is_empty()
                     && view_mode == ViewMode::List;
@@ -2633,12 +3343,22 @@ impl eframe::App for ExplorerApp {
                         tab.loading,
                         tab.error_message.as_deref(),
                         has_cb,
+                        tab.virtual_zip.is_some(),
+                        tab.group_by_date,
+                        &mut tab.collapsed_groups,
                         &mut self.internal_drag,
+                        &self.thumb_textures,
+                        &self.thumb_requested,
+                        &mut needed_thumbs,
                     );
                     if let Some(act) = act {
                         self.handle_file_view_action(&ctx, act, ActivePane::Primary);
                     }
                 }
+                if !needed_thumbs.is_empty() {
+                    self.queue_needed_thumbnails(needed_thumbs);
+                }
+            }
             }
         });
 
@@ -2673,14 +3393,4 @@ impl eframe::App for ExplorerApp {
 
         self.show_modal(&ctx);
     }
-}
-
-fn status_btn(ui: &mut egui::Ui, theme: &AppTheme, label: &str, active: bool) -> bool {
-    let color = if active {
-        theme.accent
-    } else {
-        theme.text_secondary
-    };
-    ui.add(egui::Button::new(RichText::new(label).size(11.5).color(color)).frame(false))
-        .clicked()
 }

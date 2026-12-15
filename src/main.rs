@@ -2,9 +2,12 @@
 
 mod app;
 mod config;
+mod downloads_sorter;
 mod fs_ops;
 mod fs_worker;
 mod i18n;
+mod shell_new;
+mod thumbnails;
 mod ui;
 mod watcher;
 

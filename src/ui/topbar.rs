@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 pub enum TopbarAction {
     Back,
     Forward,
+    JumpBack(usize),
+    JumpForward(usize),
     Up,
     Navigate(PathBuf),
     StartEditPath,
@@ -21,8 +23,8 @@ pub fn show_topbar(
     theme: &AppTheme,
     lang: Lang,
     current_path: &Path,
-    can_back: bool,
-    can_forward: bool,
+    history_back: &[PathBuf],
+    history_forward: &[PathBuf],
     can_up: bool,
     editing_path: bool,
     path_input: &mut String,
@@ -34,13 +36,51 @@ pub fn show_topbar(
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
 
-        if icon_nav_button(ui, theme, NavIcon::Back, can_back, lang.back_tip()).clicked() {
+        let can_back = !history_back.is_empty();
+        let can_forward = !history_forward.is_empty();
+        let back_resp = icon_nav_button(ui, theme, NavIcon::Back, can_back, lang.back_tip());
+        if can_back {
+            back_resp.context_menu(|ui| {
+                for (rev_idx, p) in history_back.iter().rev().take(12).enumerate() {
+                    let real_idx = history_back.len() - 1 - rev_idx;
+                    let label = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                    if ui.button(format!("{label}  ({})", p.display())).clicked() {
+                        action = Some(TopbarAction::JumpBack(real_idx));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if back_resp.clicked() && can_back {
             action = Some(TopbarAction::Back);
         }
-        if icon_nav_button(ui, theme, NavIcon::Forward, can_forward, lang.forward_tip()).clicked() {
+
+        let fwd_resp = icon_nav_button(ui, theme, NavIcon::Forward, can_forward, lang.forward_tip());
+        if can_forward {
+            fwd_resp.context_menu(|ui| {
+                for (rev_idx, p) in history_forward.iter().rev().take(12).enumerate() {
+                    let real_idx = history_forward.len() - 1 - rev_idx;
+                    let label = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                    if ui.button(format!("{label}  ({})", p.display())).clicked() {
+                        action = Some(TopbarAction::JumpForward(real_idx));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if fwd_resp.clicked() && can_forward {
             action = Some(TopbarAction::Forward);
         }
-        if icon_nav_button(ui, theme, NavIcon::Up, can_up, lang.up_tip()).clicked() {
+
+        if icon_nav_button(ui, theme, NavIcon::Up, can_up, lang.up_tip()).clicked() && can_up {
             action = Some(TopbarAction::Up);
         }
 

@@ -22,7 +22,7 @@ pub enum PreviewAction {
     Open(PathBuf, bool),
     CopyPath(PathBuf),
     RevealInExplorer(PathBuf),
-    ComputeSha256(PathBuf),
+    ComputeAllHashes(PathBuf),
 }
 
 pub fn show_preview_panel(
@@ -170,6 +170,16 @@ pub fn show_preview_panel(
     metadata_row(ui, theme, lang.col_size(), &entry.size_label);
     ui.add_space(6.0);
     metadata_row(ui, theme, lang.col_modified(), &entry.modified_label);
+    if let Some(target) = &entry.symlink_target {
+        ui.add_space(6.0);
+        let t_str = target.to_string_lossy();
+        metadata_row(
+            ui,
+            theme,
+            if entry.is_broken_symlink { "Broken Link" } else { "Target" },
+            &t_str,
+        );
+    }
     if let PreviewContent::Image {
         orig_width,
         orig_height,
@@ -233,7 +243,7 @@ pub fn show_preview_panel(
     if !entry.is_dir {
         ui.add_space(8.0);
         let hash_btn = egui::Button::new(
-            RichText::new(lang.calculate_sha256())
+            RichText::new("Checksums (MD5 / SHA256 / BLAKE3)")
                 .size(12.0)
                 .color(theme.text_secondary),
         )
@@ -242,7 +252,7 @@ pub fn show_preview_panel(
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(ui.available_width(), 30.0));
         if ui.add(hash_btn).clicked() {
-            action = Some(PreviewAction::ComputeSha256(entry.path.clone()));
+            action = Some(PreviewAction::ComputeAllHashes(entry.path.clone()));
         }
     }
 

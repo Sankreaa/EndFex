@@ -81,7 +81,7 @@ pub fn show_treemap(
                 egui::Color32::from_rgb(0x1f, 0x24, 0x30),
                 shrunk.width() - 10.0,
             );
-            ui.painter().galley(
+            ui.painter().with_clip_rect(shrunk.shrink(3.0)).galley(
                 pos2(shrunk.left() + 6.0, shrunk.top() + 5.0),
                 galley,
                 egui::Color32::from_rgb(0x1f, 0x24, 0x30),

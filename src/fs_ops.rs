@@ -1,5 +1,6 @@
 use crate::i18n::Lang;
 use chrono::{DateTime, Datelike, Local};
+use md5::Md5;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -71,6 +72,9 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_hidden: bool,
+    pub is_symlink: bool,
+    pub is_broken_symlink: bool,
+    pub symlink_target: Option<PathBuf>,
     pub size_bytes: u64,
     pub item_count: Option<usize>,
     pub modified: Option<SystemTime>,
@@ -300,6 +304,9 @@ pub fn build_file_entry(
         path,
         is_dir,
         is_hidden,
+        is_symlink: false,
+        is_broken_symlink: false,
+        symlink_target: None,
         size_bytes,
         item_count,
         modified,
@@ -318,8 +325,15 @@ pub fn scan_directory(dir: &Path, lang: Lang) -> io::Result<Vec<FileEntry>> {
         };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
+        let is_symlink = entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(false);
         let meta = entry.metadata().ok();
-        entries.push(build_file_entry(path, name, meta, lang, false));
+        let mut fe = build_file_entry(path.clone(), name, meta, lang, false);
+        if is_symlink {
+            fe.is_symlink = true;
+            fe.symlink_target = fs::read_link(&path).ok();
+            fe.is_broken_symlink = !path.exists();
+        }
+        entries.push(fe);
     }
     Ok(entries)
 }
@@ -448,6 +462,43 @@ pub fn set_file_readonly(path: &Path, readonly: bool) -> io::Result<()> {
 }
 
 /// Plans a 1-click folder organization into category sub-folders without modifying disk yet.
+/// Returns the semantic cleanup subfolder name for a regular top-level file, or `None` if skipped.
+pub fn cleanup_bucket_for_path(path: &Path, lang: Lang) -> Option<&'static str> {
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    if name.starts_with('.') {
+        return None;
+    }
+    let kind = classify_path(path, false);
+    let bucket = match (kind, lang) {
+        (FileKind::Image, Lang::En) => "Images",
+        (FileKind::Image, Lang::Id) => "Gambar",
+        (
+            FileKind::Pdf
+            | FileKind::Document
+            | FileKind::Spreadsheet
+            | FileKind::Presentation
+            | FileKind::Text,
+            Lang::En,
+        ) => "Documents",
+        (
+            FileKind::Pdf
+            | FileKind::Document
+            | FileKind::Spreadsheet
+            | FileKind::Presentation
+            | FileKind::Text,
+            Lang::Id,
+        ) => "Dokumen",
+        (FileKind::Archive, Lang::En) => "Archives",
+        (FileKind::Archive, Lang::Id) => "Arsip",
+        (FileKind::Audio | FileKind::Video, _) => "Media",
+        (FileKind::App, Lang::En) => "Installers",
+        (FileKind::App, Lang::Id) => "Aplikasi",
+        (FileKind::Other | FileKind::Folder, Lang::En) => "Others",
+        (FileKind::Other | FileKind::Folder, Lang::Id) => "Lainnya",
+    };
+    Some(bucket)
+}
+
 pub fn plan_smart_cleanup(dir: &Path, lang: Lang) -> Vec<(PathBuf, PathBuf)> {
     let Ok(read) = fs::read_dir(dir) else {
         return Vec::new();
@@ -461,22 +512,8 @@ pub fn plan_smart_cleanup(dir: &Path, lang: Lang) -> Vec<(PathBuf, PathBuf)> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with('.') {
+        let Some(bucket) = cleanup_bucket_for_path(&path, lang) else {
             continue;
-        }
-        let kind = classify_path(&path, false);
-        let bucket = match (kind, lang) {
-            (FileKind::Image, Lang::En) => "Images",
-            (FileKind::Image, Lang::Id) => "Gambar",
-            (FileKind::Pdf | FileKind::Document | FileKind::Spreadsheet | FileKind::Presentation | FileKind::Text, Lang::En) => "Documents",
-            (FileKind::Pdf | FileKind::Document | FileKind::Spreadsheet | FileKind::Presentation | FileKind::Text, Lang::Id) => "Dokumen",
-            (FileKind::Archive, Lang::En) => "Archives",
-            (FileKind::Archive, Lang::Id) => "Arsip",
-            (FileKind::Audio | FileKind::Video, _) => "Media",
-            (FileKind::App, Lang::En) => "Installers",
-            (FileKind::App, Lang::Id) => "Aplikasi",
-            (FileKind::Other | FileKind::Folder, Lang::En) => "Others",
-            (FileKind::Other | FileKind::Folder, Lang::Id) => "Lainnya",
         };
         let target_dir = dir.join(bucket);
         let dst = unique_destination(&target_dir, name);
@@ -684,25 +721,221 @@ pub fn compute_blake3(path: &Path) -> io::Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Computes lowercase hex SHA-256 checksum of a file.
-pub fn compute_sha256(path: &Path) -> io::Result<String> {
+#[derive(Debug, Clone)]
+pub struct FileHashes {
+    pub md5: String,
+    pub sha256: String,
+    pub blake3: String,
+}
+
+/// Computes MD5, SHA-256, and BLAKE3 in a single streaming pass over `path`.
+pub fn compute_all_hashes(path: &Path) -> io::Result<FileHashes> {
     let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut md5_h = Md5::new();
+    let mut sha_h = Sha256::new();
+    let mut b3_h = blake3::Hasher::new();
     let mut buf = [0u8; 65536];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        let slice = &buf[..n];
+        md5_h.update(slice);
+        sha_h.update(slice);
+        b3_h.update(slice);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+    Ok(FileHashes {
+        md5: bytes_to_hex(&md5_h.finalize()),
+        sha256: bytes_to_hex(&sha_h.finalize()),
+        blake3: b3_h.finalize().to_hex().to_string(),
+    })
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(hex, "{byte:02x}");
     }
-    Ok(hex)
+    hex
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    Overwrite,
+    Skip,
+    KeepBoth,
+    OverwriteIfNewer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DateGroup {
+    Today,
+    Yesterday,
+    EarlierThisWeek,
+    EarlierThisMonth,
+    LastMonth,
+    Older,
+}
+
+impl DateGroup {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Today, Lang::En) => "Today",
+            (Self::Today, Lang::Id) => "Hari ini",
+            (Self::Yesterday, Lang::En) => "Yesterday",
+            (Self::Yesterday, Lang::Id) => "Kemarin",
+            (Self::EarlierThisWeek, Lang::En) => "Earlier this week",
+            (Self::EarlierThisWeek, Lang::Id) => "Awal minggu ini",
+            (Self::EarlierThisMonth, Lang::En) => "Earlier this month",
+            (Self::EarlierThisMonth, Lang::Id) => "Awal bulan ini",
+            (Self::LastMonth, Lang::En) => "Last month",
+            (Self::LastMonth, Lang::Id) => "Bulan lalu",
+            (Self::Older, Lang::En) => "A long time ago",
+            (Self::Older, Lang::Id) => "Lebih lama",
+        }
+    }
+}
+
+/// Classifies `time` into Windows-style relative date groups (`Today`, `Yesterday`, etc.).
+pub fn classify_date_group(time: Option<SystemTime>) -> DateGroup {
+    let Some(t) = time else {
+        return DateGroup::Older;
+    };
+    let dt: DateTime<Local> = t.into();
+    let d = dt.date_naive();
+    let today = Local::now().date_naive();
+    let days = (today - d).num_days();
+    if days <= 0 {
+        DateGroup::Today
+    } else if days == 1 {
+        DateGroup::Yesterday
+    } else if days <= 7 {
+        DateGroup::EarlierThisWeek
+    } else if d.year() == today.year() && d.month() == today.month() {
+        DateGroup::EarlierThisMonth
+    } else if (d.year() == today.year() && d.month() + 1 == today.month())
+        || (d.year() + 1 == today.year() && d.month() == 12 && today.month() == 1)
+    {
+        DateGroup::LastMonth
+    } else {
+        DateGroup::Older
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileConflict {
+    pub dest: PathBuf,
+    pub src_size: u64,
+    pub dst_size: u64,
+    pub src_modified: Option<SystemTime>,
+    pub dst_modified: Option<SystemTime>,
+}
+
+pub fn detect_conflicts(sources: &[PathBuf], target_dir: &Path) -> Vec<FileConflict> {
+    let mut conflicts = Vec::new();
+    for src in sources {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dst = target_dir.join(name);
+        if dst.exists() && src != &dst {
+            let sm = fs::metadata(src).ok();
+            let dm = fs::metadata(&dst).ok();
+            conflicts.push(FileConflict {
+                dest: dst,
+                src_size: sm.as_ref().map(|m| m.len()).unwrap_or(0),
+                dst_size: dm.as_ref().map(|m| m.len()).unwrap_or(0),
+                src_modified: sm.and_then(|m| m.modified().ok()),
+                dst_modified: dm.and_then(|m| m.modified().ok()),
+            });
+        }
+    }
+    conflicts
+}
+
+/// Scans entries inside a `.zip` archive as virtual `FileEntry` rows.
+pub fn scan_zip_virtual_entries(zip_path: &Path, lang: Lang) -> io::Result<Vec<FileEntry>> {
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(io::Error::other)?;
+    let mut out = Vec::with_capacity(archive.len().min(500));
+    for i in 0..archive.len().min(500) {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        let Ok(name_cow) = entry.name() else {
+            continue;
+        };
+        let name = name_cow.into_owned();
+        let is_dir = entry.is_dir();
+        let size_bytes = entry.size();
+        let kind = classify_path(Path::new(&name), is_dir);
+        let size_label = if is_dir {
+            "Folder".to_owned()
+        } else {
+            format_size(size_bytes, lang)
+        };
+        out.push(FileEntry {
+            name_lower: name.to_lowercase(),
+            path: PathBuf::from(&name),
+            name,
+            is_dir,
+            is_hidden: false,
+            is_symlink: false,
+            is_broken_symlink: false,
+            symlink_target: None,
+            size_bytes,
+            item_count: None,
+            modified: None,
+            modified_label: "-".to_owned(),
+            size_label,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+/// Extracts a single entry from a `.zip` archive into `target_dir`.
+pub fn extract_single_zip_entry(
+    zip_path: &Path,
+    entry_name: &str,
+    target_dir: &Path,
+) -> io::Result<PathBuf> {
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(io::Error::other)?;
+    let mut entry = archive.by_name(entry_name).map_err(io::Error::other)?;
+    let file_name = Path::new(entry_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extracted_file");
+    let dest = unique_destination(target_dir, file_name);
+    if entry.is_dir() {
+        fs::create_dir_all(&dest)?;
+    } else {
+        let mut out = File::create(&dest)?;
+        io::copy(&mut entry, &mut out)?;
+    }
+    Ok(dest)
+}
+
+pub fn create_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        if target.is_dir() {
+            std::os::windows::fs::symlink_dir(target, link_path)
+        } else {
+            std::os::windows::fs::symlink_file(target, link_path)
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path)
+    }
+}
+
+pub fn create_hardlink(target: &Path, link_path: &Path) -> io::Result<()> {
+    fs::hard_link(target, link_path)
 }
 
 /// Compresses selected files/folders into a `.zip` archive.
@@ -997,6 +1230,9 @@ mod tests {
                 path: PathBuf::from("a_file.txt"),
                 is_dir: false,
                 is_hidden: false,
+                is_symlink: false,
+                is_broken_symlink: false,
+                symlink_target: None,
                 size_bytes: 100,
                 item_count: None,
                 modified: None,
@@ -1010,6 +1246,9 @@ mod tests {
                 path: PathBuf::from("z_folder"),
                 is_dir: true,
                 is_hidden: false,
+                is_symlink: false,
+                is_broken_symlink: false,
+                symlink_target: None,
                 size_bytes: 0,
                 item_count: Some(2),
                 modified: None,
@@ -1029,5 +1268,15 @@ mod tests {
         let subseq = fuzzy_score("laporan-desember.pdf", "ldp").unwrap();
         assert!(exact > subseq);
         assert!(fuzzy_score("laporan-desember.pdf", "xyz").is_none());
+    }
+
+    #[test]
+    fn classifies_today_yesterday_and_older() {
+        let now = SystemTime::now();
+        assert_eq!(classify_date_group(Some(now)), DateGroup::Today);
+        let yesterday = now - std::time::Duration::from_secs(24 * 3600);
+        assert_eq!(classify_date_group(Some(yesterday)), DateGroup::Yesterday);
+        let old = now - std::time::Duration::from_secs(90 * 24 * 3600);
+        assert_eq!(classify_date_group(Some(old)), DateGroup::Older);
     }
 }

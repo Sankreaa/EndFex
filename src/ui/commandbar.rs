@@ -1,6 +1,8 @@
 use crate::config::{Density, ViewMode};
 use crate::fs_ops::{FileKind, SortColumn, SortState};
 use crate::i18n::Lang;
+use crate::shell_new::NewTemplate;
+use crate::ui::icons::draw_file_kind_icon;
 use crate::ui::theme::AppTheme;
 use eframe::egui::{self, CornerRadius, Painter, Rect, Sense, Stroke, Vec2, pos2};
 
@@ -49,7 +51,8 @@ impl TypeFilter {
 
 pub enum CommandBarAction {
     NewFolder,
-    NewTextFile,
+    NewFromTemplate(usize),
+    NewCustomFile,
     Cut,
     Copy,
     Paste,
@@ -57,6 +60,7 @@ pub enum CommandBarAction {
     ShareCopyPath,
     Delete,
     SetSort(SortColumn, bool),
+    ToggleGroupByDate,
     SetView(ViewMode),
     ToggleDensity,
     ToggleSplitView,
@@ -68,6 +72,10 @@ pub enum CommandBarAction {
     GlobalSearch,
     FolderSizes,
     Undo,
+    Redo,
+    SaveWorkspace,
+    ManageWorkspaces,
+    CreateLink,
     CommandPalette,
 }
 
@@ -94,41 +102,51 @@ pub fn show_command_bar(
     has_selection: bool,
     has_clipboard: bool,
     sort: SortState,
+    group_by_date: bool,
     view_mode: ViewMode,
     density: Density,
     split_active: bool,
     preview_active: bool,
     type_filter: TypeFilter,
     show_hidden: bool,
+    new_templates: &[NewTemplate],
 ) -> Option<CommandBarAction> {
     let mut action = None;
 
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
 
-        // + New v
+        // + New v (left-click opens Windows Explorer-style New menu)
         let new_lbl = match lang {
             Lang::En => "New ▾",
             Lang::Id => "Baru ▾",
         };
-        let new_resp = cmd_icon_text_btn(ui, theme, CmdIcon::PlusCircle, new_lbl, true);
-        new_resp.context_menu(|ui| {
-            if ui.button(lang.new_folder_ctx()).clicked() {
+        cmd_menu_btn(ui, theme, Some(CmdIcon::PlusCircle), new_lbl, false, |ui| {
+            ui.set_min_width(230.0);
+            if menu_icon_item(ui, theme, FileKind::Folder, lang.new_folder_ctx()).clicked() {
                 action = Some(CommandBarAction::NewFolder);
                 ui.close();
             }
-            let txt_lbl = match lang {
-                Lang::En => "New Text File",
-                Lang::Id => "File Teks Baru",
-            };
-            if ui.button(txt_lbl).clicked() {
-                action = Some(CommandBarAction::NewTextFile);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("new_templates_scroll")
+                .max_height(380.0)
+                .show(ui, |ui| {
+                    for (idx, tmpl) in new_templates.iter().enumerate() {
+                        let resp = menu_icon_item(ui, theme, tmpl.kind, &tmpl.label)
+                            .on_hover_text(format!(".{}", tmpl.ext));
+                        if resp.clicked() {
+                            action = Some(CommandBarAction::NewFromTemplate(idx));
+                            ui.close();
+                        }
+                    }
+                });
+            ui.separator();
+            if menu_icon_item(ui, theme, FileKind::Other, lang.new_custom_file_menu()).clicked() {
+                action = Some(CommandBarAction::NewCustomFile);
                 ui.close();
             }
         });
-        if new_resp.clicked() {
-            action = Some(CommandBarAction::NewFolder);
-        }
 
         bar_divider(ui, theme);
 
@@ -173,6 +191,15 @@ pub fn show_command_bar(
                     ui.close();
                 }
             }
+            ui.separator();
+            let grp_lbl = match lang {
+                Lang::En => "Group by Date (Today/Yesterday)",
+                Lang::Id => "Kelompokkan Tanggal (Hari ini/Kemarin)",
+            };
+            if ui.selectable_label(group_by_date, grp_lbl).clicked() {
+                action = Some(CommandBarAction::ToggleGroupByDate);
+                ui.close();
+            }
         });
 
         // View v
@@ -187,48 +214,40 @@ pub fn show_command_bar(
             view_lbl,
             view_mode != ViewMode::List || split_active,
             |ui| {
-                if ui
-                    .selectable_label(view_mode == ViewMode::List, lang.list_view())
-                    .clicked()
-                {
-                    action = Some(CommandBarAction::SetView(ViewMode::List));
-                    ui.close();
-                }
-                if ui
-                    .selectable_label(view_mode == ViewMode::Grid, lang.grid_view())
-                    .clicked()
-                {
-                    action = Some(CommandBarAction::SetView(ViewMode::Grid));
-                    ui.close();
-                }
-                if ui
-                    .selectable_label(view_mode == ViewMode::Treemap, lang.treemap_view())
-                    .clicked()
-                {
-                    action = Some(CommandBarAction::SetView(ViewMode::Treemap));
-                    ui.close();
+                ui.set_min_width(160.0);
+                for (mode, label) in [
+                    (ViewMode::List, lang.list_view()),
+                    (ViewMode::Grid, lang.grid_view()),
+                    (ViewMode::Tree, "Tree View"),
+                    (ViewMode::Miller, "Miller Columns"),
+                    (ViewMode::Treemap, lang.treemap_view()),
+                ] {
+                    let mark = if view_mode == mode { "✓  " } else { "    " };
+                    if ui.button(format!("{mark}{label}")).clicked() {
+                        action = Some(CommandBarAction::SetView(mode));
+                        ui.close();
+                    }
                 }
                 ui.separator();
+                let compact_mark = if density == Density::Compact { "✓  " } else { "    " };
                 if ui
-                    .selectable_label(
-                        density == Density::Compact,
-                        lang.density_label(density == Density::Compact),
-                    )
+                    .button(format!("{compact_mark}{}", lang.density_label(true)))
                     .clicked()
                 {
                     action = Some(CommandBarAction::ToggleDensity);
                     ui.close();
                 }
-                if ui.selectable_label(split_active, lang.split_view()).clicked() {
+                let split_mark = if split_active { "✓  " } else { "    " };
+                if ui.button(format!("{split_mark}{}", lang.split_view())).clicked() {
                     action = Some(CommandBarAction::ToggleSplitView);
                     ui.close();
                 }
-                let det = if preview_active {
-                    lang.hide_details()
-                } else {
-                    lang.show_details()
+                let det_mark = if preview_active { "✓  " } else { "    " };
+                let det_lbl = match lang {
+                    Lang::En => "Details Panel",
+                    Lang::Id => "Panel Detail",
                 };
-                if ui.button(det).clicked() {
+                if ui.button(format!("{det_mark}{det_lbl}")).clicked() {
                     action = Some(CommandBarAction::TogglePreview);
                     ui.close();
                 }
@@ -289,8 +308,25 @@ pub fn show_command_bar(
                 ui.close();
             }
             ui.separator();
+            if ui.button("Workspaces / Profiles").clicked() {
+                action = Some(CommandBarAction::ManageWorkspaces);
+                ui.close();
+            }
+            if ui.button("Save Tabs as Workspace").clicked() {
+                action = Some(CommandBarAction::SaveWorkspace);
+                ui.close();
+            }
+            if ui.button("Create Symlink / Hardlink").clicked() {
+                action = Some(CommandBarAction::CreateLink);
+                ui.close();
+            }
+            ui.separator();
             if ui.button("Undo (Ctrl+Z)").clicked() {
                 action = Some(CommandBarAction::Undo);
+                ui.close();
+            }
+            if ui.button("Redo (Ctrl+Y)").clicked() {
+                action = Some(CommandBarAction::Redo);
                 ui.close();
             }
             if ui.button("Command Palette (Ctrl+K)").clicked() {
@@ -399,6 +435,32 @@ fn cmd_menu_btn(
     egui::Popup::menu(&resp).show(add_contents);
 }
 
+fn menu_icon_item(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    kind: FileKind,
+    label: &str,
+) -> egui::Response {
+    let font = egui::FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, theme.text_primary);
+    let w = (28.0 + galley.size().x + 12.0).max(ui.available_width());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), theme.bg_hover);
+    }
+    let ic_rect = Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), Vec2::splat(15.0));
+    draw_file_kind_icon(ui.painter(), ic_rect, kind, theme, 1.2);
+    ui.painter().galley(
+        pos2(rect.left() + 27.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme.text_primary,
+    );
+    resp
+}
+
 fn bar_divider(ui: &mut egui::Ui, theme: &AppTheme) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 20.0), Sense::hover());
     ui.painter().line_segment(
@@ -430,40 +492,6 @@ fn cmd_icon_btn(
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
     draw_cmd_icon(ui.painter(), icon_rect, icon, col, theme.folder_outline);
     resp.on_hover_text(tooltip)
-}
-
-fn cmd_icon_text_btn(
-    ui: &mut egui::Ui,
-    theme: &AppTheme,
-    icon: CmdIcon,
-    label: &str,
-    enabled: bool,
-) -> egui::Response {
-    let font = egui::FontId::proportional(12.5);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, theme.text_primary);
-    let w = 28.0 + galley.size().x + 8.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-    if enabled && resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), theme.bg_hover);
-    }
-    let icon_rect =
-        Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(15.0));
-    draw_cmd_icon(
-        ui.painter(),
-        icon_rect,
-        icon,
-        theme.text_primary,
-        theme.folder_outline,
-    );
-    ui.painter().galley(
-        pos2(rect.left() + 26.0, rect.center().y - galley.size().y * 0.5),
-        galley,
-        theme.text_primary,
-    );
-    resp
 }
 
 fn draw_cmd_icon(

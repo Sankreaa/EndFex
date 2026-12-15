@@ -285,6 +285,64 @@ impl Lang {
         }
     }
 
+    pub fn new_custom_file_menu(self) -> &'static str {
+        match self {
+            Self::En => "Custom File...",
+            Self::Id => "File Kustom...",
+        }
+    }
+
+    pub fn new_custom_file_title(self) -> &'static str {
+        match self {
+            Self::En => "Create New File",
+            Self::Id => "Buat File Baru",
+        }
+    }
+
+    pub fn default_new_custom_file(self) -> &'static str {
+        match self {
+            Self::En => "untitled.txt",
+            Self::Id => "file_baru.txt",
+        }
+    }
+
+    pub fn created_toast(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Created: {name}"),
+            Self::Id => format!("Dibuat: {name}"),
+        }
+    }
+
+    pub fn auto_sort_downloads_label(self, enabled: bool) -> &'static str {
+        match (self, enabled) {
+            (Self::En, true) => "Auto-Sort Downloads: ON",
+            (Self::En, false) => "Auto-Sort Downloads: OFF",
+            (Self::Id, true) => "Saring Otomatis Downloads: AKTIF",
+            (Self::Id, false) => "Saring Otomatis Downloads: NONAKTIF",
+        }
+    }
+
+    pub fn sort_downloads_now(self) -> &'static str {
+        match self {
+            Self::En => "Sort Downloads Now",
+            Self::Id => "Rapikan Downloads Sekarang",
+        }
+    }
+
+    pub fn download_sorted_toast(self, file_name: &str, bucket: &str) -> String {
+        match self {
+            Self::En => format!("Downloads: {file_name} -> {bucket}"),
+            Self::Id => format!("Downloads: {file_name} -> {bucket}"),
+        }
+    }
+
+    pub fn downloads_sorted_count_toast(self, count: usize) -> String {
+        match self {
+            Self::En => format!("Sorted {count} item(s) in Downloads"),
+            Self::Id => format!("{count} file di Downloads dirapikan"),
+        }
+    }
+
     pub fn save(self) -> &'static str {
         match self {
             Self::En => "Save",
@@ -408,13 +466,6 @@ impl Lang {
         match self {
             Self::En => "Drop files to copy into this folder",
             Self::Id => "Lepaskan file untuk menyalin ke folder ini",
-        }
-    }
-
-    pub fn calculate_sha256(self) -> &'static str {
-        match self {
-            Self::En => "Copy SHA-256",
-            Self::Id => "Salin SHA-256",
         }
     }
 

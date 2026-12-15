@@ -9,6 +9,8 @@ use std::path::PathBuf;
 pub enum ViewMode {
     List,
     Grid,
+    Tree,
+    Miller,
     Treemap,
 }
 
@@ -27,11 +29,14 @@ pub struct AppConfig {
     pub lang_override: Option<String>,
     pub show_hidden: bool,
     pub show_preview: bool,
+    pub auto_sort_downloads: bool,
     pub view_mode: ViewMode,
     pub custom_pins: Vec<PathBuf>,
     pub file_tags: BTreeMap<PathBuf, String>,
     pub saved_tabs: Vec<PathBuf>,
     pub saved_active_tab: usize,
+    pub saved_split_path: Option<PathBuf>,
+    pub workspaces: BTreeMap<String, Vec<PathBuf>>,
 }
 
 impl Default for AppConfig {
@@ -43,11 +48,14 @@ impl Default for AppConfig {
             lang_override: None,
             show_hidden: false,
             show_preview: true,
+            auto_sort_downloads: true,
             view_mode: ViewMode::List,
             custom_pins: Vec::new(),
             file_tags: BTreeMap::new(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
+            saved_split_path: None,
+            workspaces: BTreeMap::new(),
         }
     }
 }
@@ -90,8 +98,7 @@ impl AppConfig {
     pub fn resolved_lang(&self) -> Lang {
         match self.lang_override.as_deref() {
             Some("id") => Lang::Id,
-            Some("en") => Lang::En,
-            _ => Lang::detect_system(),
+            _ => Lang::En,
         }
     }
 
