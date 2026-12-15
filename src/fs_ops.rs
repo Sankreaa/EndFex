@@ -408,13 +408,28 @@ pub fn content_search_directory(root: &Path, needle: &str, lang: Lang, limit: us
 
 /// Sums recursive file sizes across all nested subfolders (skipping symlinks/junctions).
 pub fn compute_folder_size_recursive(dir: &Path) -> u64 {
+    compute_folder_size_cancellable(dir, || false).unwrap_or(0)
+}
+
+/// Cancellable variant of `compute_folder_size_recursive` that yields periodically to keep I/O light.
+pub fn compute_folder_size_cancellable<F: Fn() -> bool>(dir: &Path, is_cancelled: F) -> Option<u64> {
     let mut total = 0u64;
+    let mut seen = 0u32;
     for entry in WalkDir::new(dir)
         .min_depth(1)
         .follow_links(false)
         .into_iter()
         .flatten()
     {
+        seen = seen.wrapping_add(1);
+        if seen.is_multiple_of(256) {
+            if is_cancelled() {
+                return None;
+            }
+            if seen.is_multiple_of(1024) {
+                std::thread::yield_now();
+            }
+        }
         if entry.path_is_symlink() {
             continue;
         }
@@ -424,7 +439,25 @@ pub fn compute_folder_size_recursive(dir: &Path) -> u64 {
             total = total.saturating_add(m.len());
         }
     }
-    total
+    Some(total)
+}
+
+/// Folders skipped during *automatic* background folder-size calculation to avoid heavy disk spikes.
+pub fn is_heavy_auto_skip_folder(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "appdata"
+            | "windows"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "$recycle.bin"
+            | "system volume information"
+            | "recovery"
+            | "node_modules"
+            | ".git"
+            | "target"
+    )
 }
 
 #[derive(Debug, Clone)]

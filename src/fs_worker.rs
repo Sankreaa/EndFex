@@ -1,7 +1,7 @@
 use crate::fs_ops::{
     ConflictPolicy, DuplicateGroup, FileEntry, FileHashes, FileKind, IndexedItem, SortState,
-    build_global_index, compress_to_zip, compute_all_hashes, compute_folder_size_recursive,
-    content_search_directory, copy_recursive, deep_search_directory, extract_single_zip_entry,
+    build_global_index, compress_to_zip, compute_all_hashes, compute_folder_size_cancellable,
+    compute_folder_size_recursive, content_search_directory, copy_recursive, deep_search_directory, extract_single_zip_entry,
     extract_zip_here, find_duplicates, list_zip_entries, move_path, move_to_trash, scan_directory,
     scan_zip_virtual_entries, sort_entries, unique_destination,
 };
@@ -204,6 +204,9 @@ impl FsWorker {
         thread::Builder::new()
             .name("fs-bg-worker".to_owned())
             .spawn(move || {
+                #[cfg(windows)]
+                lower_current_thread_priority();
+
                 while let Ok(cmd) = bg_rx.recv() {
                     if let WorkerCommand::ComputeFolderSizes {
                         tab_id,
@@ -213,22 +216,34 @@ impl FsWorker {
                     } = cmd
                     {
                         let my_gen = bg_gen.load(Ordering::Relaxed);
-                        for chunk in folders.chunks(8) {
+                        let mut batch = Vec::with_capacity(4);
+                        for f in folders {
                             if bg_gen.load(Ordering::Relaxed) != my_gen {
                                 break;
                             }
-                            let sizes: Vec<(PathBuf, u64)> = chunk
-                                .par_iter()
-                                .map(|f| (f.clone(), compute_folder_size_recursive(f)))
-                                .collect();
-                            if bg_gen.load(Ordering::Relaxed) != my_gen {
+                            let Some(sz) = compute_folder_size_cancellable(&f, || {
+                                bg_gen.load(Ordering::Relaxed) != my_gen
+                            }) else {
                                 break;
+                            };
+                            batch.push((f, sz));
+                            if batch.len() >= 4 {
+                                let _ = evt_tx.send(WorkerEvent::FolderSizesComputed {
+                                    tab_id,
+                                    request_id,
+                                    dir: dir.clone(),
+                                    sizes: std::mem::take(&mut batch),
+                                });
+                                ctx.request_repaint();
                             }
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        if !batch.is_empty() && bg_gen.load(Ordering::Relaxed) == my_gen {
                             let _ = evt_tx.send(WorkerEvent::FolderSizesComputed {
                                 tab_id,
                                 request_id,
-                                dir: dir.clone(),
-                                sizes,
+                                dir,
+                                sizes: batch,
                             });
                             ctx.request_repaint();
                         }
@@ -273,6 +288,19 @@ impl FsWorker {
 
     pub fn try_recv(&self) -> Option<WorkerEvent> {
         self.evt_rx.try_recv().ok()
+    }
+}
+
+#[cfg(windows)]
+fn lower_current_thread_priority() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(h_thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
 

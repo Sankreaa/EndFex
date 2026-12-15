@@ -4,8 +4,8 @@ use crate::fs_ops::{
     ConflictPolicy, DateGroup, DiskInfo, DuplicateGroup, FileConflict, FileEntry, FileHashes,
     FileProperties, IndexedItem, SortState, active_disk_for_path, build_file_entry,
     create_hardlink, create_symlink, detect_conflicts, detect_git_branch, detect_onedrive_dir,
-    format_modified, format_size, fuzzy_score, list_disks, plan_smart_cleanup,
-    read_file_properties, reformat_entries, set_file_readonly, sort_entries,
+    format_modified, format_size, fuzzy_score, is_heavy_auto_skip_folder, list_disks,
+    plan_smart_cleanup, read_file_properties, reformat_entries, set_file_readonly, sort_entries,
 };
 use crate::fs_worker::{FsWorker, PreviewPayload, WorkerCommand, WorkerEvent};
 use crate::i18n::Lang;
@@ -234,6 +234,7 @@ pub struct ExplorerApp {
     thumb_textures: HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: HashSet<PathBuf>,
     thumb_order: VecDeque<PathBuf>,
+    folder_size_cache: HashMap<PathBuf, (u64, Instant)>,
     modal: Option<ModalDialog>,
 }
 
@@ -335,6 +336,7 @@ impl ExplorerApp {
             thumb_textures: HashMap::new(),
             thumb_requested: HashSet::new(),
             thumb_order: VecDeque::new(),
+            folder_size_cache: HashMap::new(),
             modal: None,
         };
         app.request_scan_by_id(active_tab_id);
@@ -858,6 +860,9 @@ impl ExplorerApp {
         let id = tab.id;
         let seq = tab.scan_seq;
         let dir = tab.current_path.clone();
+        for f in &folders {
+            self.folder_size_cache.remove(f);
+        }
         self.set_toast(self.lang.working_label());
         self.worker.send(WorkerCommand::ComputeFolderSizes {
             tab_id: id,
@@ -1037,17 +1042,49 @@ impl ExplorerApp {
                             }
                             tab.primary_idx = tab.selected_indices.iter().next().copied();
 
-                            // Automatically compute folder sizes in background for real-time WizTree-style bars
-                            if tab.virtual_zip.is_none() {
-                                let folders: Vec<PathBuf> = tab
+                            // Apply cached folder sizes immediately and only compute missing/non-heavy folders.
+                            let folder_plan = if tab.virtual_zip.is_none() {
+                                let seq = tab.scan_seq;
+                                let dir = tab.current_path.clone();
+                                let dir_entries: Vec<(usize, PathBuf, bool, String)> = tab
                                     .entries
                                     .iter()
-                                    .filter(|e| e.is_dir)
-                                    .map(|e| e.path.clone())
+                                    .enumerate()
+                                    .filter(|(_, e)| e.is_dir)
+                                    .map(|(i, e)| (i, e.path.clone(), e.is_hidden, e.name.clone()))
                                     .collect();
+                                Some((seq, dir, dir_entries))
+                            } else {
+                                None
+                            };
+                            if let Some((seq, dir, dir_entries)) = folder_plan {
+                                let lang = self.lang;
+                                let now = Instant::now();
+                                let cache_ttl = Duration::from_secs(90);
+                                let mut cached_updates = Vec::new();
+                                let mut folders = Vec::new();
+                                for (idx, fpath, is_hidden, fname) in dir_entries {
+                                    if let Some(&(bytes, ts)) = self.folder_size_cache.get(&fpath)
+                                        && now.duration_since(ts) < cache_ttl
+                                    {
+                                        cached_updates.push((idx, bytes));
+                                    } else if (!is_hidden || show_hidden)
+                                        && !is_heavy_auto_skip_folder(&fname)
+                                    {
+                                        folders.push(fpath);
+                                    }
+                                }
+                                if !cached_updates.is_empty()
+                                    && let Some(tab) = self.find_tab_by_id_mut(tab_id)
+                                {
+                                    for (idx, bytes) in cached_updates {
+                                        if let Some(entry) = tab.entries.get_mut(idx) {
+                                            entry.size_bytes = bytes;
+                                            entry.size_label = format_size(bytes, lang);
+                                        }
+                                    }
+                                }
                                 if !folders.is_empty() {
-                                    let seq = tab.scan_seq;
-                                    let dir = tab.current_path.clone();
                                     self.worker.send(WorkerCommand::ComputeFolderSizes {
                                         tab_id,
                                         request_id: seq,
@@ -1091,6 +1128,13 @@ impl ExplorerApp {
                     sizes,
                 } => {
                     let lang = self.lang;
+                    let now = Instant::now();
+                    if self.folder_size_cache.len() > 1000 {
+                        self.folder_size_cache.clear();
+                    }
+                    for (folder_path, bytes) in &sizes {
+                        self.folder_size_cache.insert(folder_path.clone(), (*bytes, now));
+                    }
                     let Some(tab) = self.find_tab_by_id_mut(tab_id) else {
                         continue;
                     };

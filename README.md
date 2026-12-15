@@ -6,11 +6,13 @@ A lightweight, high-speed desktop file explorer written in Rust using `eframe` /
 
 - **Home Dashboard:** Quick access cards with pastel folder icons, drive capacity bars, and recently modified items.
 - **Integrated Borderless Titlebar & Multi-Tab:** Windows 11-style tab strip with draggable titlebar and window controls.
-- **Command Bar:** Quick toolbar for `New`, `Cut`, `Copy`, `Paste`, `Rename`, `Share`, `Delete`, `Sort`, `View`, `Filter`, and tools (`•••`).
-- **Real-Time Parallel Folder Sizing:** Automatically computes recursive folder sizes in the background via `rayon` with proportional size bars and `AtomicU64` cancellation when navigating away.
+- **Command Bar & Windows `ShellNew` Menu:** Left-click `+ New ▾` for a Windows Explorer-style dropdown (New Folder, `ShellNew` registry templates, built-in `.txt`/`.bmp`/`.md`/`.json`/`.py`/`.zip`, and `Custom File...`), plus `Cut`, `Copy`, `Paste`, `Rename`, `Share`, `Delete`, `Sort`, `View`, `Filter`, and tools (`•••`).
+- **Auto-Sort Downloads:** Watches `Downloads` in the background (with `AUTO` sidebar badge & right-click toggle) to move finished downloads into category subfolders (`Images`, `Documents`, `Archives`, `Media`, `Installers`, `Others`), skipping `.crdownload`/`.part`/`.tmp` partial files.
+- **Automatic File Thumbnails:** Lazily loads Windows Shell thumbnails (`IShellItemImageFactory`) with `image` crate fallback directly in **Grid View**, **List View**, and the **Details / Quick Look** preview.
+- **Lightweight Background Folder Sizing:** Computes folder sizes on a low-priority background thread with `AtomicU64` instant cancellation, 90-second caching, and automatic skipping of heavy system/dev folders (`AppData`, `Windows`, `node_modules`, `.git`, `target`), with full manual scan via `Disk Usage / Folder Sizes`.
 - **Instant Fuzzy & Content Search:** Subsequence fuzzy matching in the active folder and **Global Search** (`Ctrl+Shift+F`), plus recursive content search (`isi:<text>` or `content:<text>`).
 - **BLAKE3 Parallel Duplicate Finder:** 3-stage duplicate scan (size → 4 KB header → parallel `blake3` hash) with Recycle Bin cleanup.
-- **Multiple View Modes & Split View:** Switch between `List`, `Grid`, and `Treemap` views, toggle `Compact` / `Comfy` density, or open dual panes (`Ctrl+Shift+S`).
+- **Multiple View Modes & Split View:** Switch between `List`, `Grid`, `Tree`, `Miller Columns`, and `Treemap` views, toggle `Compact` / `Comfy` density, or open dual panes (`Ctrl+Shift+S`).
 - **Smart Context Preview & Quick Look:** Live preview for images (with pixel dimensions), text/code, `.csv` tables, and `.zip` archive contents, plus `Space` Quick Look.
 - **Smart Cleanup & File Tags:** 1-click folder organizer with dry-run preview & undo (`Ctrl+Z`), plus pastel file tags (`Important`, `Work`, `Review`, `Done`).
 - **System Locale & Themes:** Defaults to OS language (`EN` / `ID`) with instant toggle, Light/Dark modes, and 5 pastel accent colors persisted in `config.json`.
