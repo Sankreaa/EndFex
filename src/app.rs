@@ -234,6 +234,7 @@ pub struct ExplorerApp {
 
     clipboard: Option<ClipboardState>,
     internal_drag: Option<Vec<PathBuf>>,
+    marquee_start: Option<egui::Pos2>,
     undo_stack: Vec<UndoAction>,
     redo_stack: Vec<UndoAction>,
     expanded_dirs: BTreeSet<PathBuf>,
@@ -337,6 +338,7 @@ impl ExplorerApp {
             indexing_global: false,
             clipboard: None,
             internal_drag: None,
+            marquee_start: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             expanded_dirs: BTreeSet::new(),
@@ -2608,6 +2610,17 @@ impl ExplorerApp {
             FileViewAction::SelectSingle(idx) => self.select_single(ctx, idx),
             FileViewAction::SelectToggle(idx) => self.select_toggle(ctx, idx),
             FileViewAction::SelectRange(idx) => self.select_range(ctx, idx),
+            FileViewAction::MarqueeSelect(indices) => {
+                let tab = self.pane_mut();
+                tab.selected_indices = indices.into_iter().collect();
+                tab.primary_idx = tab.selected_indices.iter().next().copied();
+            }
+            FileViewAction::ClearSelection => {
+                let tab = self.pane_mut();
+                tab.selected_indices.clear();
+                tab.primary_idx = None;
+                self.refresh_preview_for_primary(ctx);
+            }
             FileViewAction::QuickLook(idx) => {
                 self.select_single(ctx, idx);
                 self.modal = Some(ModalDialog::QuickLook);
@@ -2681,6 +2694,42 @@ impl ExplorerApp {
                 self.modal = Some(ModalDialog::NewFolder {
                     name: self.lang.default_new_folder().to_owned(),
                 });
+            }
+            FileViewAction::ContextNewShortcut => {
+                self.modal = Some(ModalDialog::NewShortcut {
+                    target: String::new(),
+                    name: "New Shortcut".to_owned(),
+                });
+            }
+            FileViewAction::ContextNewFromTemplate(idx) => {
+                if let Some(tmpl) = self.new_templates.get(idx).cloned() {
+                    let dir = self.pane().current_path.clone();
+                    match create_from_template(&dir, &tmpl, self.lang) {
+                        Ok(dest) => {
+                            let created_name = dest
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| tmpl.label.clone());
+                            self.set_toast(self.lang.created_toast(&created_name));
+                            let id = self.pane().id;
+                            self.request_scan_by_id(id);
+                        }
+                        Err(e) => self.set_toast(format!("{e}")),
+                    }
+                }
+            }
+            FileViewAction::ContextNewCustomFile => {
+                self.modal = Some(ModalDialog::NewCustomFile {
+                    name: self.lang.default_new_custom_file().to_owned(),
+                });
+            }
+            FileViewAction::ContextOpenCurrentTerminal => {
+                let p = self.pane().current_path.clone();
+                self.open_in_terminal(&p);
+            }
+            FileViewAction::ContextCurrentProperties => {
+                let p = self.pane().current_path.clone();
+                self.open_properties_for(&p);
             }
             FileViewAction::ContextCopyPath(p) => {
                 ctx.copy_text(p.to_string_lossy().into_owned());
@@ -3396,6 +3445,8 @@ impl eframe::App for ExplorerApp {
                                 tab.group_by_date,
                                 &mut tab.collapsed_groups,
                                 &mut self.internal_drag,
+                                &mut self.marquee_start,
+                                &self.new_templates,
                                 &self.thumb_textures,
                                 &self.thumb_requested,
                                 &mut needed_thumbs,
@@ -3453,6 +3504,8 @@ impl eframe::App for ExplorerApp {
                                     tab.group_by_date,
                                     &mut tab.collapsed_groups,
                                     &mut self.internal_drag,
+                                    &mut self.marquee_start,
+                                    &self.new_templates,
                                     &self.thumb_textures,
                                     &self.thumb_requested,
                                     &mut needed_thumbs,
@@ -3533,6 +3586,8 @@ impl eframe::App for ExplorerApp {
                         tab.group_by_date,
                         &mut tab.collapsed_groups,
                         &mut self.internal_drag,
+                        &mut self.marquee_start,
+                        &self.new_templates,
                         &self.thumb_textures,
                         &self.thumb_requested,
                         &mut needed_thumbs,

@@ -1,6 +1,7 @@
 use crate::config::{Density, ViewMode};
 use crate::fs_ops::{DateGroup, FileEntry, SortColumn, SortState, classify_date_group};
 use crate::i18n::Lang;
+use crate::shell_new::NewTemplate;
 use crate::ui::icons::draw_file_kind_icon;
 use crate::ui::sidebar::tag_color;
 use crate::ui::theme::AppTheme;
@@ -12,6 +13,8 @@ pub enum FileViewAction {
     SelectSingle(usize),
     SelectToggle(usize),
     SelectRange(usize),
+    MarqueeSelect(Vec<usize>),
+    ClearSelection,
     Open(PathBuf, bool),
     OpenInNewTab(PathBuf),
     ChangeSort(SortColumn),
@@ -22,6 +25,11 @@ pub enum FileViewAction {
     ContextBulkRename(Vec<PathBuf>),
     ContextDelete(Vec<PathBuf>),
     ContextNewFolder,
+    ContextNewShortcut,
+    ContextNewFromTemplate(usize),
+    ContextNewCustomFile,
+    ContextOpenCurrentTerminal,
+    ContextCurrentProperties,
     ContextCopyPath(PathBuf),
     ContextOpenTerminal(PathBuf),
     ContextPinSidebar(PathBuf, bool),
@@ -61,6 +69,8 @@ pub fn show_file_view(
     group_by_date: bool,
     collapsed_groups: &mut BTreeSet<DateGroup>,
     internal_drag: &mut Option<Vec<PathBuf>>,
+    marquee_start: &mut Option<egui::Pos2>,
+    new_templates: &[NewTemplate],
     thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
@@ -119,6 +129,12 @@ pub fn show_file_view(
         return action;
     }
 
+    let pane_rect = ui.available_rect_before_wrap();
+    let bg_interact_rect = egui::Rect::from_min_max(
+        pane_rect.min,
+        pos2((pane_rect.right() - 14.0).max(pane_rect.left() + 10.0), pane_rect.bottom()),
+    );
+
     if visible_indices.is_empty() {
         ui.add_space(32.0);
         ui.vertical_centered(|ui| {
@@ -128,8 +144,26 @@ pub fn show_file_view(
                     .size(13.5),
             );
         });
+        let bg_resp = ui.interact(
+            bg_interact_rect,
+            ui.scope_id().with("empty_folder_bg_ctx"),
+            Sense::click(),
+        );
+        if !in_virtual_zip {
+            show_empty_space_context_menu(
+                &bg_resp,
+                theme,
+                lang,
+                has_clipboard,
+                new_templates,
+                &mut action,
+            );
+        }
         return action;
     }
+
+    let mut any_item_hovered = false;
+    let mut item_rects: Vec<(usize, egui::Rect)> = Vec::new();
 
     match view_mode {
         ViewMode::List => {
@@ -153,6 +187,8 @@ pub fn show_file_view(
                 thumbnails,
                 thumb_requested,
                 needed_thumbs,
+                &mut any_item_hovered,
+                &mut item_rects,
                 &mut action,
             );
         }
@@ -172,10 +208,80 @@ pub fn show_file_view(
                 thumbnails,
                 thumb_requested,
                 needed_thumbs,
+                &mut any_item_hovered,
+                &mut item_rects,
                 &mut action,
             );
         }
         ViewMode::Tree | ViewMode::Miller | ViewMode::Treemap => {}
+    }
+
+    // Marquee (rubber-band) selection & empty-space context menu
+    if matches!(view_mode, ViewMode::List | ViewMode::Grid) {
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+
+        if primary_pressed
+            && !any_item_hovered
+            && internal_drag.is_none()
+            && let Some(pos) = pointer_pos
+            && bg_interact_rect.contains(pos)
+        {
+            *marquee_start = Some(pos);
+        }
+
+        if let Some(start) = *marquee_start {
+            if primary_down {
+                if let Some(cur) = pointer_pos {
+                    if start.distance(cur) > 4.0 {
+                        let sel_rect = egui::Rect::from_two_pos(start, cur);
+                        ui.painter().with_clip_rect(bg_interact_rect).rect_filled(
+                            sel_rect,
+                            CornerRadius::same(3),
+                            theme.accent.linear_multiply(0.18),
+                        );
+                        ui.painter().with_clip_rect(bg_interact_rect).rect_stroke(
+                            sel_rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.2, theme.accent),
+                            StrokeKind::Inside,
+                        );
+                        let hits: Vec<usize> = item_rects
+                            .iter()
+                            .filter(|(_, r)| r.intersects(sel_rect))
+                            .map(|(idx, _)| *idx)
+                            .collect();
+                        action = Some(FileViewAction::MarqueeSelect(hits));
+                    }
+                }
+            } else {
+                if let Some(cur) = pointer_pos
+                    && start.distance(cur) <= 4.0
+                    && !ui.input(|i| i.modifiers.ctrl || i.modifiers.shift)
+                    && action.is_none()
+                {
+                    action = Some(FileViewAction::ClearSelection);
+                }
+                *marquee_start = None;
+            }
+        }
+
+        if !any_item_hovered && !in_virtual_zip {
+            let bg_resp = ui.interact(
+                bg_interact_rect,
+                ui.scope_id().with("pane_empty_bg_ctx"),
+                Sense::click(),
+            );
+            show_empty_space_context_menu(
+                &bg_resp,
+                theme,
+                lang,
+                has_clipboard,
+                new_templates,
+                &mut action,
+            );
+        }
     }
 
     action
@@ -208,6 +314,8 @@ fn show_list_rows(
     thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
+    any_item_hovered: &mut bool,
+    item_rects: &mut Vec<(usize, egui::Rect)>,
     action: &mut Option<FileViewAction>,
 ) {
     let col_mod_w = col_widths[0];
@@ -304,6 +412,10 @@ fn show_list_rows(
                     Vec2::new(ui.available_width(), row_height),
                     Sense::click_and_drag(),
                 );
+                item_rects.push((entry_idx, rect));
+                if resp.hovered() {
+                    *any_item_hovered = true;
+                }
 
                 if is_selected {
                     ui.painter()
@@ -508,6 +620,8 @@ fn show_grid_rows(
     thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
+    any_item_hovered: &mut bool,
+    item_rects: &mut Vec<(usize, egui::Rect)>,
     action: &mut Option<FileViewAction>,
 ) {
     let cell_w = 114.0;
@@ -531,6 +645,10 @@ fn show_grid_rows(
                             Vec2::new(cell_w, cell_h),
                             Sense::click_and_drag(),
                         );
+                        item_rects.push((entry_idx, rect));
+                        if resp.hovered() {
+                            *any_item_hovered = true;
+                        }
                         if is_selected {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::same(10), theme.bg_selected);
@@ -599,6 +717,93 @@ fn show_grid_rows(
                 });
             }
         });
+}
+
+fn show_empty_space_context_menu(
+    resp: &egui::Response,
+    _theme: &AppTheme,
+    lang: Lang,
+    has_clipboard: bool,
+    new_templates: &[NewTemplate],
+    action: &mut Option<FileViewAction>,
+) {
+    resp.context_menu(|ui| {
+        ui.set_min_width(190.0);
+        let new_lbl = match lang {
+            Lang::En => "New",
+            Lang::Id => "Baru",
+        };
+        ui.menu_button(new_lbl, |ui| {
+            if ui.button(lang.new_folder_ctx()).clicked() {
+                *action = Some(FileViewAction::ContextNewFolder);
+                ui.close();
+            }
+            if ui.button(lang.new_shortcut_menu()).clicked() {
+                *action = Some(FileViewAction::ContextNewShortcut);
+                ui.close();
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("ctx_new_templates_scroll")
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for (idx, tmpl) in new_templates.iter().enumerate() {
+                        if ui.button(&tmpl.label).clicked() {
+                            *action = Some(FileViewAction::ContextNewFromTemplate(idx));
+                            ui.close();
+                        }
+                    }
+                });
+            ui.separator();
+            if ui.button(lang.new_custom_file_menu()).clicked() {
+                *action = Some(FileViewAction::ContextNewCustomFile);
+                ui.close();
+            }
+        });
+
+        ui.separator();
+        if ui
+            .add_enabled(has_clipboard, egui::Button::new(lang.paste_ctx()))
+            .clicked()
+        {
+            *action = Some(FileViewAction::ContextPaste);
+            ui.close();
+        }
+        let sort_lbl = match lang {
+            Lang::En => "Sort by",
+            Lang::Id => "Urutkan",
+        };
+        ui.menu_button(sort_lbl, |ui| {
+            for (col, label) in [
+                (SortColumn::Name, lang.col_name()),
+                (SortColumn::Modified, lang.col_modified()),
+                (SortColumn::Size, lang.col_size()),
+                (SortColumn::Kind, lang.col_kind()),
+            ] {
+                if ui.button(label).clicked() {
+                    *action = Some(FileViewAction::ChangeSort(col));
+                    ui.close();
+                }
+            }
+        });
+        let refresh_lbl = match lang {
+            Lang::En => "Refresh (F5)",
+            Lang::Id => "Muat Ulang (F5)",
+        };
+        if ui.button(refresh_lbl).clicked() {
+            *action = Some(FileViewAction::Refresh);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(lang.open_in_terminal()).clicked() {
+            *action = Some(FileViewAction::ContextOpenCurrentTerminal);
+            ui.close();
+        }
+        if ui.button(lang.properties_label()).clicked() {
+            *action = Some(FileViewAction::ContextCurrentProperties);
+            ui.close();
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
