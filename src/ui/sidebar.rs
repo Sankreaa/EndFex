@@ -70,6 +70,8 @@ pub enum SidebarAction {
     ToggleAutoSortDownloads,
     SortDownloadsNow,
     EditDownloadRules,
+    ApplySavedSearch(String),
+    RemoveSavedSearch(usize),
     DropInto {
         sources: Vec<PathBuf>,
         target_dir: PathBuf,
@@ -97,6 +99,7 @@ pub fn show_sidebar(
     active_disk: Option<&DiskInfo>,
     current_path: &Path,
     auto_sort_downloads: bool,
+    saved_searches: &[(String, String)],
     internal_drag: &mut Option<Vec<PathBuf>>,
 ) -> Option<SidebarAction> {
     let mut action = None;
@@ -113,7 +116,7 @@ pub fn show_sidebar(
                 ui.add_space(4.0);
                 for item in &data.primary {
                     let active = current_path == item.path;
-                    let resp = sidebar_row(ui, theme, &item.label, item.icon, item.pinned, active, false);
+                    let resp = sidebar_row(ui, theme, &item.label, item.icon, item.pinned, active);
                     if let Some(drop) = check_sidebar_drop(ui, theme, &resp, &item.path, internal_drag) {
                         action = Some(drop);
                     } else if resp.clicked() {
@@ -135,7 +138,6 @@ pub fn show_sidebar(
                         item.icon,
                         item.pinned,
                         active,
-                        is_downloads && auto_sort_downloads,
                     );
                     if is_downloads {
                         resp.context_menu(|ui| {
@@ -198,7 +200,7 @@ pub fn show_sidebar(
 
                 for disk in disks {
                     let active = current_path == disk.mount_point;
-                    let resp = sidebar_row(ui, theme, &disk.name, SidebarIcon::Drive, false, active, false);
+                    let resp = sidebar_row(ui, theme, &disk.name, SidebarIcon::Drive, false, active);
                     if let Some(drop) = check_sidebar_drop(ui, theme, &resp, &disk.mount_point, internal_drag) {
                         action = Some(drop);
                     } else if resp.clicked() {
@@ -243,6 +245,48 @@ pub fn show_sidebar(
                     );
                     if resp.clicked() {
                         action = Some(SidebarAction::FilterTag(key.to_owned()));
+                    }
+                }
+
+                if !saved_searches.is_empty() {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Saved Searches")
+                                .size(11.5)
+                                .strong()
+                                .color(theme.text_muted),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    for (idx, (label, query)) in saved_searches.iter().enumerate() {
+                        let row_w = ui.available_width();
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+                        if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
+                        }
+                        let galley = ui.painter().layout_no_wrap(
+                            format!("?  {label}"),
+                            egui::FontId::proportional(12.5),
+                            theme.text_primary,
+                        );
+                        ui.painter().galley(
+                            egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            theme.text_primary,
+                        );
+                        if resp.clicked() {
+                            action = Some(SidebarAction::ApplySavedSearch(query.clone()));
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button("Remove").clicked() {
+                                action = Some(SidebarAction::RemoveSavedSearch(idx));
+                                ui.close();
+                            }
+                        });
                     }
                 }
             });
@@ -349,7 +393,6 @@ fn sidebar_row(
     icon: SidebarIcon,
     pinned: bool,
     active: bool,
-    auto_badge: bool,
 ) -> egui::Response {
     let row_w = ui.available_width();
     let row_h = 34.0;
@@ -378,45 +421,16 @@ fn sidebar_row(
     draw_sidebar_icon(ui.painter(), icon_rect, icon, theme);
 
     let text_x = rect.left() + 38.0;
-    let right_reserve = if auto_badge {
-        56.0
-    } else if pinned {
-        24.0
-    } else {
-        10.0
-    };
+    let right_reserve = if pinned { 24.0 } else { 10.0 };
     let max_text_w = (rect.right() - text_x - right_reserve).max(20.0);
     let galley = ui.painter().layout(
         label.to_owned(),
         egui::FontId::proportional(13.0),
-        if active {
-            theme.text_primary
-        } else {
-            theme.text_primary
-        },
+        theme.text_primary,
         max_text_w,
     );
     let text_pos = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
     ui.painter().galley(text_pos, galley, theme.text_primary);
-
-    if auto_badge {
-        let badge_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - if pinned { 36.0 } else { 22.0 }, rect.center().y),
-            Vec2::new(32.0, 15.0),
-        );
-        ui.painter().rect_filled(
-            badge_rect,
-            CornerRadius::same(4),
-            theme.accent.linear_multiply(0.22),
-        );
-        ui.painter().text(
-            badge_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "AUTO",
-            egui::FontId::proportional(9.0),
-            theme.accent,
-        );
-    }
 
     if pinned {
         let pin_rect = egui::Rect::from_center_size(

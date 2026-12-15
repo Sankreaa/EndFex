@@ -14,6 +14,8 @@ pub enum TabBarAction {
     Select(usize),
     Close(usize),
     NewTab,
+    Duplicate(usize),
+    Reorder(usize, usize),
 }
 
 /// Renders a Windows 11 Explorer-style tab strip with icon, title, close button, and '+' button.
@@ -33,8 +35,18 @@ pub fn show_tabbar(
         let tab_w = (avail / tabs.len().max(1) as f32).clamp(120.0, 220.0);
         let tab_h = 34.0;
 
+        let drag_id = ui.scope_id().with("tab_drag_idx");
+        let mut dragging_idx: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+        let mut tab_rects = Vec::with_capacity(tabs.len());
+
         for (idx, tab) in tabs.iter().enumerate() {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, tab_h), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, tab_h), Sense::click_and_drag());
+            tab_rects.push(rect);
+
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                dragging_idx = Some(idx);
+                ui.data_mut(|d| d.insert_temp(drag_id, idx));
+            }
 
             let close_rect = egui::Rect::from_center_size(
                 pos2(rect.right() - 18.0, rect.center().y),
@@ -129,6 +141,41 @@ pub fn show_tabbar(
                 }
             } else if resp.middle_clicked() {
                 action = Some(TabBarAction::Close(idx));
+            }
+            resp.context_menu(|ui| {
+                if ui.button("Duplicate Tab").clicked() {
+                    action = Some(TabBarAction::Duplicate(idx));
+                    ui.close();
+                }
+                if ui.button("Close Tab").clicked() {
+                    action = Some(TabBarAction::Close(idx));
+                    ui.close();
+                }
+            });
+        }
+
+        if let Some(from_idx) = dragging_idx {
+            if ui.input(|i| i.pointer.primary_down()) {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    for (j, r) in tab_rects.iter().enumerate() {
+                        if j != from_idx && r.contains(pos) {
+                            ui.painter().line_segment(
+                                [pos2(r.left(), r.top() + 4.0), pos2(r.left(), r.bottom() - 4.0)],
+                                Stroke::new(2.0, theme.accent),
+                            );
+                        }
+                    }
+                }
+            } else {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    for (j, r) in tab_rects.iter().enumerate() {
+                        if j != from_idx && r.contains(pos) {
+                            action = Some(TabBarAction::Reorder(from_idx, j));
+                            break;
+                        }
+                    }
+                }
+                ui.data_mut(|d| d.remove_temp::<usize>(drag_id));
             }
         }
 

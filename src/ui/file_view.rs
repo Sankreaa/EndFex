@@ -2,7 +2,7 @@ use crate::config::{Density, ViewMode};
 use crate::fs_ops::{DateGroup, FileEntry, SortColumn, SortState, classify_date_group};
 use crate::i18n::Lang;
 use crate::shell_new::NewTemplate;
-use crate::ui::icons::draw_file_kind_icon;
+use crate::ui::icons::{draw_file_kind_icon, draw_folder_outline};
 use crate::ui::sidebar::tag_color;
 use crate::ui::theme::AppTheme;
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Sense, Stroke, StrokeKind, Vec2, pos2};
@@ -22,6 +22,9 @@ pub enum FileViewAction {
     ContextCut(Vec<PathBuf>),
     ContextPaste,
     ContextRename(PathBuf, String),
+    CommitInlineRename(PathBuf, String),
+    CancelInlineRename,
+    ContextOpenWith(PathBuf),
     ContextBulkRename(Vec<PathBuf>),
     ContextDelete(Vec<PathBuf>),
     ContextNewFolder,
@@ -31,6 +34,8 @@ pub enum FileViewAction {
     ContextOpenCurrentTerminal,
     ContextCurrentProperties,
     ContextCopyPath(PathBuf),
+    ContextCopyName(String),
+    ContextConvertImages(Vec<PathBuf>, &'static str),
     ContextOpenTerminal(PathBuf),
     ContextPinSidebar(PathBuf, bool),
     ContextCompressZip(Vec<PathBuf>),
@@ -40,6 +45,7 @@ pub enum FileViewAction {
     ContextCreateLink(PathBuf),
     ContextProperties(PathBuf),
     ContextSetTag(Vec<PathBuf>, Option<String>),
+    ContextSetFolderColor(Vec<PathBuf>, Option<String>),
     QuickLook(usize),
     DropInto {
         sources: Vec<PathBuf>,
@@ -61,6 +67,7 @@ pub fn show_file_view(
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
     file_tags: &BTreeMap<PathBuf, String>,
+    folder_colors: &BTreeMap<PathBuf, String>,
     sort: SortState,
     loading: bool,
     error: Option<&str>,
@@ -70,10 +77,13 @@ pub fn show_file_view(
     collapsed_groups: &mut BTreeSet<DateGroup>,
     internal_drag: &mut Option<Vec<PathBuf>>,
     marquee_start: &mut Option<egui::Pos2>,
+    inline_rename: &mut Option<(PathBuf, String)>,
+    inline_rename_just_opened: &mut bool,
     new_templates: &[NewTemplate],
     thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
+    git_statuses: &HashMap<PathBuf, char>,
 ) -> Option<FileViewAction> {
     let mut action = None;
     let avail_w = ui.available_width();
@@ -163,6 +173,7 @@ pub fn show_file_view(
     }
 
     let mut any_item_hovered = false;
+    let track_rects = marquee_start.is_some();
     let mut item_rects: Vec<(usize, egui::Rect)> = Vec::new();
 
     match view_mode {
@@ -178,17 +189,22 @@ pub fn show_file_view(
                 selected_indices,
                 custom_pins,
                 file_tags,
+                folder_colors,
                 has_clipboard,
                 in_virtual_zip,
                 group_by_date,
                 collapsed_groups,
                 internal_drag,
                 avail_w,
+                inline_rename,
+                inline_rename_just_opened,
                 thumbnails,
                 thumb_requested,
                 needed_thumbs,
+                git_statuses,
                 &mut any_item_hovered,
                 &mut item_rects,
+                track_rects,
                 &mut action,
             );
         }
@@ -201,15 +217,20 @@ pub fn show_file_view(
                 visible_indices,
                 selected_indices,
                 custom_pins,
+                folder_colors,
                 has_clipboard,
                 in_virtual_zip,
                 internal_drag,
                 avail_w,
+                inline_rename,
+                inline_rename_just_opened,
                 thumbnails,
                 thumb_requested,
                 needed_thumbs,
+                git_statuses,
                 &mut any_item_hovered,
                 &mut item_rects,
+                track_rects,
                 &mut action,
             );
         }
@@ -305,17 +326,22 @@ fn show_list_rows(
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
     file_tags: &BTreeMap<PathBuf, String>,
+    folder_colors: &BTreeMap<PathBuf, String>,
     has_clipboard: bool,
     in_virtual_zip: bool,
     group_by_date: bool,
     collapsed_groups: &mut BTreeSet<DateGroup>,
     internal_drag: &mut Option<Vec<PathBuf>>,
     avail_w: f32,
+    inline_rename: &mut Option<(PathBuf, String)>,
+    inline_rename_just_opened: &mut bool,
     thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
+    git_statuses: &HashMap<PathBuf, char>,
     any_item_hovered: &mut bool,
     item_rects: &mut Vec<(usize, egui::Rect)>,
+    track_rects: bool,
     action: &mut Option<FileViewAction>,
 ) {
     let col_mod_w = col_widths[0];
@@ -412,7 +438,9 @@ fn show_list_rows(
                     Vec2::new(ui.available_width(), row_height),
                     Sense::click_and_drag(),
                 );
-                item_rects.push((entry_idx, rect));
+                if track_rects {
+                    item_rects.push((entry_idx, rect));
+                }
                 if resp.hovered() {
                     *any_item_hovered = true;
                 }
@@ -448,6 +476,7 @@ fn show_list_rows(
                     thumbnails,
                     thumb_requested,
                     needed_thumbs,
+                    folder_colors,
                 );
 
                 let font = FontId::proportional(13.0);
@@ -475,18 +504,65 @@ fn show_list_rows(
                 } else {
                     entry.name.clone()
                 };
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    display_name,
-                    font.clone(),
-                    name_color,
-                );
-                job.wrap = egui::text::TextWrapping::truncate_at_width(max_name);
-                let name_galley = ui.painter().layout_job(job);
-                ui.painter().galley(
-                    pos2(name_x, rect.center().y - name_galley.size().y * 0.5),
-                    name_galley,
-                    name_color,
-                );
+                let is_inline_editing = inline_rename
+                    .as_ref()
+                    .is_some_and(|(p, _)| p == &entry.path);
+                if is_inline_editing {
+                    if let Some((target_path, edit_buf)) = inline_rename.as_mut() {
+                        let edit_rect = egui::Rect::from_min_size(
+                            pos2(name_x, rect.center().y - 10.0),
+                            Vec2::new(max_name, 20.0),
+                        );
+                        let resp_edit = ui.put(
+                            edit_rect,
+                            egui::TextEdit::singleline(edit_buf).desired_width(max_name),
+                        );
+                        if *inline_rename_just_opened {
+                            resp_edit.request_focus();
+                            *inline_rename_just_opened = false;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !edit_buf.trim().is_empty()
+                        {
+                            *action = Some(FileViewAction::CommitInlineRename(
+                                target_path.clone(),
+                                edit_buf.trim().to_owned(),
+                            ));
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            || resp_edit.lost_focus()
+                        {
+                            *action = Some(FileViewAction::CancelInlineRename);
+                        }
+                    }
+                } else {
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        display_name,
+                        font.clone(),
+                        name_color,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(max_name);
+                    let name_galley = ui.painter().layout_job(job);
+                    let nw = name_galley.size().x;
+                    ui.painter().galley(
+                        pos2(name_x, rect.center().y - name_galley.size().y * 0.5),
+                        name_galley,
+                        name_color,
+                    );
+                    if let Some(&st) = git_statuses.get(&entry.path) {
+                        let col = match st {
+                            '?' => theme.folder_outline,
+                            'A' => theme.accent,
+                            'D' => theme.danger,
+                            _ => theme.text_muted,
+                        };
+                        ui.painter().text(
+                            pos2((name_x + nw + 10.0).min(rect.left() + col_name_w - 8.0), rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            st.to_string(),
+                            FontId::monospace(10.5),
+                            col,
+                        );
+                    }
+                }
 
                 let mut x = rect.left() + 12.0 + col_name_w;
                 draw_cell_text(
@@ -613,15 +689,20 @@ fn show_grid_rows(
     visible_indices: &[usize],
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
+    folder_colors: &BTreeMap<PathBuf, String>,
     has_clipboard: bool,
     in_virtual_zip: bool,
     internal_drag: &mut Option<Vec<PathBuf>>,
     avail_w: f32,
+    inline_rename: &mut Option<(PathBuf, String)>,
+    inline_rename_just_opened: &mut bool,
     thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
+    _git_statuses: &HashMap<PathBuf, char>,
     any_item_hovered: &mut bool,
     item_rects: &mut Vec<(usize, egui::Rect)>,
+    track_rects: bool,
     action: &mut Option<FileViewAction>,
 ) {
     let cell_w = 114.0;
@@ -645,7 +726,9 @@ fn show_grid_rows(
                             Vec2::new(cell_w, cell_h),
                             Sense::click_and_drag(),
                         );
-                        item_rects.push((entry_idx, rect));
+                        if track_rects {
+                            item_rects.push((entry_idx, rect));
+                        }
                         if resp.hovered() {
                             *any_item_hovered = true;
                         }
@@ -675,6 +758,7 @@ fn show_grid_rows(
                             thumbnails,
                             thumb_requested,
                             needed_thumbs,
+                            folder_colors,
                         );
 
                         let name_color = if entry.is_hidden {
@@ -682,20 +766,53 @@ fn show_grid_rows(
                         } else {
                             theme.text_primary
                         };
-                        let galley = ui.painter().layout(
-                            entry.name.clone(),
-                            FontId::proportional(12.0),
-                            name_color,
-                            cell_w - 14.0,
-                        );
-                        let gx = (rect.center().x - galley.size().x * 0.5)
-                            .max(rect.left() + 7.0);
-                        let clip = rect.shrink2(egui::vec2(5.0, 4.0));
-                        ui.painter().with_clip_rect(clip).galley(
-                            pos2(gx, rect.top() + 68.0),
-                            galley,
-                            name_color,
-                        );
+                        let is_inline_editing = inline_rename
+                            .as_ref()
+                            .is_some_and(|(p, _)| p == &entry.path);
+                        if is_inline_editing {
+                            if let Some((target_path, edit_buf)) = inline_rename.as_mut() {
+                                let edit_rect = egui::Rect::from_min_size(
+                                    pos2(rect.left() + 6.0, rect.top() + 66.0),
+                                    Vec2::new(cell_w - 12.0, 22.0),
+                                );
+                                let resp_edit = ui.put(
+                                    edit_rect,
+                                    egui::TextEdit::singleline(edit_buf)
+                                        .desired_width(cell_w - 12.0),
+                                );
+                                if *inline_rename_just_opened {
+                                    resp_edit.request_focus();
+                                    *inline_rename_just_opened = false;
+                                }
+                                if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !edit_buf.trim().is_empty()
+                                {
+                                    *action = Some(FileViewAction::CommitInlineRename(
+                                        target_path.clone(),
+                                        edit_buf.trim().to_owned(),
+                                    ));
+                                } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                    || resp_edit.lost_focus()
+                                {
+                                    *action = Some(FileViewAction::CancelInlineRename);
+                                }
+                            }
+                        } else {
+                            let galley = ui.painter().layout(
+                                entry.name.clone(),
+                                FontId::proportional(12.0),
+                                name_color,
+                                cell_w - 14.0,
+                            );
+                            let gx = (rect.center().x - galley.size().x * 0.5)
+                                .max(rect.left() + 7.0);
+                            let clip = rect.shrink2(egui::vec2(5.0, 4.0));
+                            ui.painter().with_clip_rect(clip).galley(
+                                pos2(gx, rect.top() + 68.0),
+                                galley,
+                                name_color,
+                            );
+                        }
 
                         handle_item_interaction(
                             ui,
@@ -817,7 +934,22 @@ fn draw_thumbnail_or_icon(
     thumbnails: &HashMap<PathBuf, egui::TextureHandle>,
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
+    folder_colors: &BTreeMap<PathBuf, String>,
 ) {
+    if entry.is_dir
+        && let Some(col_key) = folder_colors.get(&entry.path)
+    {
+        let col = match col_key.as_str() {
+            "blue" => crate::ui::theme::pastel::SKY_BLUE.stroke,
+            "pink" => crate::ui::theme::pastel::PINK.stroke,
+            "teal" => crate::ui::theme::pastel::TEAL.stroke,
+            "peach" => crate::ui::theme::pastel::PEACH.stroke,
+            "lavender" => crate::ui::theme::pastel::LAVENDER.stroke,
+            _ => theme.folder_outline,
+        };
+        draw_folder_outline(ui.painter(), icon_rect, col);
+        return;
+    }
     if let Some(tex) = thumbnails.get(&entry.path) {
         let tex_size = tex.resolution_vec2();
         if tex_size.x > 0.0 && tex_size.y > 0.0 {
@@ -860,18 +992,19 @@ fn handle_item_interaction(
     theme: &AppTheme,
     action: &mut Option<FileViewAction>,
 ) {
-    let targets: Vec<PathBuf> = if selected_indices.contains(&entry_idx) && selected_indices.len() > 1
-    {
-        selected_indices
-            .iter()
-            .filter_map(|&i| entries.get(i).map(|e| e.path.clone()))
-            .collect()
-    } else {
-        vec![entry.path.clone()]
+    let collect_targets = || -> Vec<PathBuf> {
+        if selected_indices.contains(&entry_idx) && selected_indices.len() > 1 {
+            selected_indices
+                .iter()
+                .filter_map(|&i| entries.get(i).map(|e| e.path.clone()))
+                .collect()
+        } else {
+            vec![entry.path.clone()]
+        }
     };
 
     if resp.drag_started_by(egui::PointerButton::Primary) {
-        *internal_drag = Some(targets.clone());
+        *internal_drag = Some(collect_targets());
     }
 
     if let Some(drag_sources) = internal_drag.as_ref()
@@ -911,12 +1044,17 @@ fn handle_item_interaction(
         *action = Some(FileViewAction::OpenInNewTab(entry.path.clone()));
     }
 
-    let is_zip = !entry.is_dir
+    let is_archive = !entry.is_dir
         && entry
             .path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "rar"
+                )
+            });
     let is_pinned = custom_pins.contains(&entry.path);
 
     resp.context_menu(|ui| {
@@ -927,8 +1065,13 @@ fn handle_item_interaction(
             }
             return;
         }
+        let targets = collect_targets();
         if ui.button(lang.open()).clicked() {
             *action = Some(FileViewAction::Open(entry.path.clone(), entry.is_dir));
+            ui.close();
+        }
+        if !entry.is_dir && ui.button(lang.open_with()).clicked() {
+            *action = Some(FileViewAction::ContextOpenWith(entry.path.clone()));
             ui.close();
         }
         if entry.is_dir {
@@ -986,7 +1129,7 @@ fn handle_item_interaction(
             *action = Some(FileViewAction::ContextCompressZip(targets.clone()));
             ui.close();
         }
-        if is_zip && ui.button(lang.extract_here()).clicked() {
+        if is_archive && ui.button(lang.extract_here()).clicked() {
             *action = Some(FileViewAction::ContextExtractZip(entry.path.clone()));
             ui.close();
         }
@@ -998,6 +1141,44 @@ fn handle_item_interaction(
         if ui.button(lang.copy_path()).clicked() {
             *action = Some(FileViewAction::ContextCopyPath(entry.path.clone()));
             ui.close();
+        }
+        if ui.button("Copy Name").clicked() {
+            *action = Some(FileViewAction::ContextCopyName(entry.name.clone()));
+            ui.close();
+        }
+        if entry.kind == crate::fs_ops::FileKind::Image {
+            ui.menu_button("Convert Image", |ui| {
+                for fmt in ["png", "jpg", "webp"] {
+                    if ui.button(fmt.to_uppercase()).clicked() {
+                        *action = Some(FileViewAction::ContextConvertImages(targets.clone(), fmt));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if entry.is_dir {
+            ui.menu_button("Folder Color", |ui| {
+                for (key, lbl) in [
+                    ("blue", "Blue"),
+                    ("pink", "Pink"),
+                    ("teal", "Teal"),
+                    ("peach", "Peach"),
+                    ("lavender", "Lavender"),
+                ] {
+                    if ui.button(lbl).clicked() {
+                        *action = Some(FileViewAction::ContextSetFolderColor(
+                            targets.clone(),
+                            Some(key.to_owned()),
+                        ));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Default").clicked() {
+                    *action = Some(FileViewAction::ContextSetFolderColor(targets.clone(), None));
+                    ui.close();
+                }
+            });
         }
         ui.menu_button(lang.tags_section(), |ui| {
             for key in ["important", "work", "review", "done"] {

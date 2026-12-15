@@ -1,8 +1,9 @@
 use crate::fs_ops::{
     ConflictPolicy, DuplicateGroup, FileEntry, FileHashes, FileKind, IndexedItem, SortState,
     build_global_index, compress_to_zip, compute_all_hashes, compute_folder_size_cancellable,
-    compute_folder_size_recursive, content_search_directory, copy_recursive, deep_search_directory, extract_single_zip_entry,
-    extract_zip_here, find_duplicates, list_zip_entries, move_path, move_to_trash, scan_directory,
+    compute_folder_size_recursive, content_search_directory, copy_recursive,
+    copy_recursive_with_progress, deep_search_directory, extract_archive_here, extract_single_zip_entry, find_duplicates,
+    list_zip_entries, move_path, move_to_trash, read_hex_snippet, scan_directory,
     scan_zip_virtual_entries, sort_entries, unique_destination,
 };
 use crate::i18n::Lang;
@@ -11,10 +12,11 @@ use image::imageops::FilterType;
 use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 
 #[derive(Debug)]
 pub enum WorkerCommand {
@@ -170,11 +172,40 @@ pub enum WorkerEvent {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub active: bool,
+    pub is_move: bool,
+    pub current_file: String,
+    pub done_items: usize,
+    pub total_items: usize,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub started_at: Instant,
+}
+
+impl Default for TransferProgress {
+    fn default() -> Self {
+        Self {
+            active: false,
+            is_move: false,
+            current_file: String::new(),
+            done_items: 0,
+            total_items: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            started_at: Instant::now(),
+        }
+    }
+}
+
 pub struct FsWorker {
     fast_tx: Sender<WorkerCommand>,
     bg_tx: Sender<WorkerCommand>,
     evt_rx: Receiver<WorkerEvent>,
     size_gen: Arc<AtomicU64>,
+    transfer_progress: Arc<Mutex<TransferProgress>>,
+    transfer_cancel: Arc<AtomicBool>,
 }
 
 impl FsWorker {
@@ -186,14 +217,47 @@ impl FsWorker {
         let (bg_tx, bg_rx) = unbounded::<WorkerCommand>();
         let (evt_tx, evt_rx) = unbounded::<WorkerEvent>();
         let size_gen = Arc::new(AtomicU64::new(0));
+        let transfer_progress = Arc::new(Mutex::new(TransferProgress::default()));
+        let transfer_cancel = Arc::new(AtomicBool::new(false));
 
         let fast_evt_tx = evt_tx.clone();
         let fast_ctx = ctx.clone();
+        let fast_prog = Arc::clone(&transfer_progress);
+        let fast_cancel = Arc::clone(&transfer_cancel);
         thread::Builder::new()
             .name("fs-fast-worker".to_owned())
             .spawn(move || {
                 while let Ok(cmd) = fast_rx.recv() {
-                    let event = handle_command(cmd);
+                    let event = match cmd {
+                        WorkerCommand::Paste {
+                            sources,
+                            target_dir,
+                            is_move,
+                        } => handle_paste_with_progress(
+                            &sources,
+                            &target_dir,
+                            is_move,
+                            None,
+                            &fast_prog,
+                            &fast_cancel,
+                            &fast_ctx,
+                        ),
+                        WorkerCommand::PasteWithPolicy {
+                            sources,
+                            target_dir,
+                            is_move,
+                            policy,
+                        } => handle_paste_with_progress(
+                            &sources,
+                            &target_dir,
+                            is_move,
+                            Some(policy),
+                            &fast_prog,
+                            &fast_cancel,
+                            &fast_ctx,
+                        ),
+                        other => handle_command(other),
+                    };
                     let _ = fast_evt_tx.send(event);
                     fast_ctx.request_repaint();
                 }
@@ -261,7 +325,20 @@ impl FsWorker {
             bg_tx,
             evt_rx,
             size_gen,
+            transfer_progress,
+            transfer_cancel,
         }
+    }
+
+    pub fn transfer_progress(&self) -> TransferProgress {
+        self.transfer_progress
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn cancel_transfer(&self) {
+        self.transfer_cancel.store(true, Ordering::Relaxed);
     }
 
     pub fn send(&self, cmd: WorkerCommand) {
@@ -301,6 +378,149 @@ fn lower_current_thread_priority() {
     const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+fn handle_paste_with_progress(
+    sources: &[PathBuf],
+    target_dir: &Path,
+    is_move: bool,
+    policy: Option<ConflictPolicy>,
+    progress: &Arc<Mutex<TransferProgress>>,
+    cancel: &Arc<AtomicBool>,
+    ctx: &eframe::egui::Context,
+) -> WorkerEvent {
+    cancel.store(false, Ordering::Relaxed);
+    let total_bytes: u64 = sources
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| if m.is_file() { m.len() } else { 0 }))
+        .sum();
+    if let Ok(mut p) = progress.lock() {
+        *p = TransferProgress {
+            active: true,
+            is_move,
+            current_file: String::new(),
+            done_items: 0,
+            total_items: sources.len(),
+            done_bytes: 0,
+            total_bytes,
+            started_at: Instant::now(),
+        };
+    }
+    ctx.request_repaint();
+
+    let mut count = 0usize;
+    let mut err_msg: Option<String> = None;
+
+    for src in sources {
+        if cancel.load(Ordering::Relaxed) {
+            err_msg = Some("Transfer cancelled".to_owned());
+            break;
+        }
+        let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_move && src.parent() == Some(target_dir) {
+            continue;
+        }
+        if let Ok(mut p) = progress.lock() {
+            p.current_file = file_name.to_owned();
+        }
+        ctx.request_repaint();
+
+        let dst = match policy {
+            None => unique_destination(target_dir, file_name),
+            Some(pol) => {
+                let direct = target_dir.join(file_name);
+                if direct.exists() {
+                    match pol {
+                        ConflictPolicy::Skip => continue,
+                        ConflictPolicy::KeepBoth => unique_destination(target_dir, file_name),
+                        ConflictPolicy::Overwrite => direct,
+                        ConflictPolicy::OverwriteIfNewer => {
+                            let sm = fs::metadata(src).and_then(|m| m.modified()).ok();
+                            let dm = fs::metadata(&direct).and_then(|m| m.modified()).ok();
+                            if sm > dm { direct } else { continue }
+                        }
+                    }
+                } else {
+                    direct
+                }
+            }
+        };
+
+        if let Some(pol) = policy
+            && (dst.exists() && pol == ConflictPolicy::Overwrite
+                || (dst == target_dir.join(file_name) && dst.exists()))
+        {
+            if dst.is_dir() {
+                let _ = fs::remove_dir_all(&dst);
+            } else {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+
+        let res = if is_move {
+            move_path(src, &dst)
+        } else {
+            let mut last_repaint = Instant::now();
+            let mut on_bytes = |n: u64| {
+                if let Ok(mut p) = progress.lock() {
+                    p.done_bytes = p.done_bytes.saturating_add(n);
+                }
+                if last_repaint.elapsed().as_millis() >= 60 {
+                    last_repaint = Instant::now();
+                    ctx.request_repaint();
+                }
+            };
+            copy_recursive_with_progress(src, &dst, &mut on_bytes, &|| {
+                cancel.load(Ordering::Relaxed)
+            })
+        };
+
+        let res = match res {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && !cancel.load(Ordering::Relaxed) =>
+            {
+                crate::ntfs_usn::run_elevated_copy_or_move(src, &dst, is_move)
+            }
+            other => other,
+        };
+
+        if let Err(e) = res {
+            err_msg = Some(if cancel.load(Ordering::Relaxed) {
+                "Transfer cancelled".to_owned()
+            } else {
+                format!("Failed '{file_name}': {e}")
+            });
+            break;
+        }
+        count += 1;
+        if let Ok(mut p) = progress.lock() {
+            p.done_items = count;
+        }
+        ctx.request_repaint();
+    }
+
+    if let Ok(mut p) = progress.lock() {
+        p.active = false;
+    }
+    ctx.request_repaint();
+
+    if let Some(error) = err_msg {
+        return WorkerEvent::OpCompleted {
+            message: String::new(),
+            error: Some(error),
+            refresh_dir: target_dir.to_path_buf(),
+        };
+    }
+
+    let verb = if is_move { "dipindahkan" } else { "disalin" };
+    WorkerEvent::OpCompleted {
+        message: format!("{count} item {verb}"),
+        error: None,
+        refresh_dir: target_dir.to_path_buf(),
     }
 }
 
@@ -518,7 +738,7 @@ fn handle_command(cmd: WorkerCommand) -> WorkerEvent {
                 .unwrap_or("extracted");
             let dest = unique_destination(&target_dir, stem);
             let _ = fs::create_dir_all(&dest);
-            match extract_zip_here(&archive, &dest) {
+            match extract_archive_here(&archive, &dest) {
                 Ok(n) => WorkerEvent::OpCompleted {
                     message: format!("Extracted {n} items"),
                     error: None,
@@ -740,6 +960,11 @@ fn load_preview_payload(path: &PathBuf, kind: FileKind) -> PreviewPayload {
             orig_height: height as u32,
             rgba,
         };
+    }
+
+    // Fallback to compact hex dump preview for binary/unknown files.
+    if let Some(hex) = read_hex_snippet(path, 256) {
+        return PreviewPayload::Text(hex);
     }
 
     PreviewPayload::None

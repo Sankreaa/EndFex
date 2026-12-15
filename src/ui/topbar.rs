@@ -15,6 +15,10 @@ pub enum TopbarAction {
     CommitEditPath(String),
     CancelEditPath,
     DeepSearch(String),
+    DropInto {
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -30,6 +34,7 @@ pub fn show_topbar(
     path_input: &mut String,
     search_query: &mut String,
     focus_search: &mut bool,
+    internal_drag: &mut Option<Vec<PathBuf>>,
 ) -> Option<TopbarAction> {
     let mut action = None;
 
@@ -138,6 +143,46 @@ pub fn show_topbar(
                             egui::Button::new(RichText::new(label).size(13.0).color(text_color))
                                 .frame(false),
                         );
+                        if let Some(sources) = internal_drag.as_ref()
+                            && ui.rect_contains_pointer(btn.rect)
+                        {
+                            ui.painter().rect_stroke(
+                                btn.rect.expand(2.0),
+                                CornerRadius::same(5),
+                                Stroke::new(1.2, theme.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                            if ui.input(|i| i.pointer.any_released()) {
+                                action = Some(TopbarAction::DropInto {
+                                    sources: sources.clone(),
+                                    target_dir: seg_path.clone(),
+                                });
+                                *internal_drag = None;
+                            }
+                        }
+                        let seg_for_menu = seg_path.clone();
+                        btn.context_menu(|ui| {
+                            ui.set_min_width(160.0);
+                            if let Ok(read) = std::fs::read_dir(&seg_for_menu) {
+                                let mut dirs: Vec<(String, PathBuf)> = read
+                                    .flatten()
+                                    .filter_map(|e| {
+                                        let p = e.path();
+                                        p.is_dir().then(|| {
+                                            (e.file_name().to_string_lossy().into_owned(), p)
+                                        })
+                                    })
+                                    .take(20)
+                                    .collect();
+                                dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+                                for (name, sub) in dirs {
+                                    if ui.button(name).clicked() {
+                                        action = Some(TopbarAction::Navigate(sub));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
                         if btn.clicked() {
                             action = Some(TopbarAction::Navigate(seg_path));
                         }

@@ -6,8 +6,11 @@ mod downloads_sorter;
 mod fs_ops;
 mod fs_worker;
 mod i18n;
+mod ntfs_usn;
+mod ole_drag;
 mod shell_new;
 mod thumbnails;
+mod tray;
 mod ui;
 mod watcher;
 
@@ -15,9 +18,24 @@ use app::ExplorerApp;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // Optional on-demand elevated helper mode (matches Arke: main UI stays unprivileged).
+    if std::env::args().any(|a| a == "--build-usn-index") {
+        let disks: Vec<std::path::PathBuf> = fs_ops::list_disks()
+            .into_iter()
+            .map(|d| d.mount_point)
+            .collect();
+        if let Ok(items) = ntfs_usn::build_usn_index_for_drives(&disks, 250_000) {
+            fs_ops::save_global_index(&items);
+        }
+        return Ok(());
+    }
+
+    let cfg = config::AppConfig::load();
+    let win_w = cfg.window_width.clamp(760.0, 4096.0);
+    let win_h = cfg.window_height.clamp(480.0, 2160.0);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1160.0, 720.0])
+            .with_inner_size([win_w, win_h])
             .with_min_inner_size([760.0, 480.0])
             .with_decorations(false)
             .with_drag_and_drop(true)

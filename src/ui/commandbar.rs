@@ -77,6 +77,14 @@ pub enum CommandBarAction {
     SaveWorkspace,
     ManageWorkspaces,
     CreateLink,
+    CompareSplitPanes,
+    ToggleTerminalPanel,
+    ToggleVimMode,
+    RebuildUsnIndex,
+    SaveCurrentSearch,
+    OrganizeScreenshots,
+    OpenProjectCode,
+    MinimizeToTray,
     CommandPalette,
 }
 
@@ -110,6 +118,7 @@ pub fn show_command_bar(
     preview_active: bool,
     type_filter: TypeFilter,
     show_hidden: bool,
+    is_project_dir: bool,
     new_templates: &[NewTemplate],
 ) -> Option<CommandBarAction> {
     let mut action = None;
@@ -338,9 +347,37 @@ pub fn show_command_bar(
                 action = Some(CommandBarAction::CommandPalette);
                 ui.close();
             }
+            if ui.button("Minimize to Tray").clicked() {
+                action = Some(CommandBarAction::MinimizeToTray);
+                ui.close();
+            }
+            if ui.button("Compare Split Panes").clicked() {
+                action = Some(CommandBarAction::CompareSplitPanes);
+                ui.close();
+            }
+            if ui.button("Terminal Panel (Ctrl+`)").clicked() {
+                action = Some(CommandBarAction::ToggleTerminalPanel);
+                ui.close();
+            }
+            if ui.button("Toggle Vim Navigation (j/k/h/l)").clicked() {
+                action = Some(CommandBarAction::ToggleVimMode);
+                ui.close();
+            }
+            if ui.button("Rebuild Fast Index (NTFS / Admin)").clicked() {
+                action = Some(CommandBarAction::RebuildUsnIndex);
+                ui.close();
+            }
+            if ui.button("Save Current Search").clicked() {
+                action = Some(CommandBarAction::SaveCurrentSearch);
+                ui.close();
+            }
+            if ui.button("Organize Screenshots (YYYY-MM)").clicked() {
+                action = Some(CommandBarAction::OrganizeScreenshots);
+                ui.close();
+            }
         });
 
-        // Right-aligned Details panel toggle button for 1-click minimize/restore
+        // Right-aligned Details panel toggle + Project quick-launch button
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let det_lbl = match lang {
                 Lang::En => "Details",
@@ -381,6 +418,29 @@ pub fn show_command_bar(
                 .clicked()
             {
                 action = Some(CommandBarAction::TogglePreview);
+            }
+            if is_project_dir {
+                let (p_rect, p_resp) = ui.allocate_exact_size(Vec2::new(84.0, 26.0), Sense::click());
+                if p_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(p_rect, CornerRadius::same(6), theme.bg_hover);
+                }
+                let p_galley = ui.painter().layout_no_wrap(
+                    "Open in Code".to_owned(),
+                    egui::FontId::proportional(11.5),
+                    theme.accent,
+                );
+                ui.painter().galley(
+                    pos2(
+                        p_rect.center().x - p_galley.size().x * 0.5,
+                        p_rect.center().y - p_galley.size().y * 0.5,
+                    ),
+                    p_galley,
+                    theme.accent,
+                );
+                if p_resp.clicked() {
+                    action = Some(CommandBarAction::OpenProjectCode);
+                }
             }
         });
     });

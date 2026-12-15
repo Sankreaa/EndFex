@@ -130,16 +130,34 @@ pub fn show_preview_panel(
                     });
             }
             PreviewContent::Text(snippet) => {
+                let ext = entry
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_md = ext == "md" || ext == "markdown";
+                let is_code = matches!(
+                    ext.as_str(),
+                    "rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "toml" | "json" | "c" | "cpp"
+                        | "h" | "hpp" | "go" | "java" | "sh" | "ps1" | "sql"
+                );
                 egui::ScrollArea::vertical()
                     .id_salt("preview_text_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(snippet)
-                                .monospace()
-                                .size(11.0)
-                                .color(theme.text_secondary),
-                        );
+                        if is_md {
+                            render_markdown_preview(ui, theme, snippet);
+                        } else if is_code {
+                            render_code_preview(ui, theme, snippet);
+                        } else {
+                            ui.label(
+                                RichText::new(snippet)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme.text_secondary),
+                            );
+                        }
                     });
             }
             PreviewContent::None => {
@@ -257,6 +275,88 @@ pub fn show_preview_panel(
     }
 
     action
+}
+
+fn render_code_preview(ui: &mut egui::Ui, theme: &AppTheme, text: &str) {
+    let keywords = [
+        "fn", "pub", "let", "mut", "struct", "enum", "impl", "use", "mod", "match", "if", "else",
+        "for", "while", "loop", "return", "def", "class", "import", "from", "const", "function",
+        "async", "await", "true", "false", "None", "Some", "Ok", "Err",
+    ];
+    for line in text.lines().take(200) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') {
+            ui.label(
+                RichText::new(line)
+                    .monospace()
+                    .size(10.5)
+                    .color(theme.text_muted),
+            );
+            continue;
+        }
+        let mut job = egui::text::LayoutJob::default();
+        let font = egui::FontId::monospace(10.5);
+        for token in line.split_inclusive(|c: char| !c.is_alphanumeric() && c != '_') {
+            let word = token.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let color = if keywords.contains(&word) {
+                theme.accent
+            } else if token.contains('"') || token.contains('\'') {
+                theme.folder_outline
+            } else {
+                theme.text_secondary
+            };
+            job.append(
+                token,
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        ui.label(job);
+    }
+}
+
+fn render_markdown_preview(ui: &mut egui::Ui, theme: &AppTheme, text: &str) {
+    let mut in_code = false;
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            ui.label(
+                RichText::new(trimmed)
+                    .monospace()
+                    .size(10.5)
+                    .color(theme.accent),
+            );
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" {
+            ui.separator();
+        } else if let Some(h) = trimmed.strip_prefix("### ") {
+            ui.label(RichText::new(h).strong().size(12.5).color(theme.text_primary));
+        } else if let Some(h) = trimmed.strip_prefix("## ") {
+            ui.label(RichText::new(h).strong().size(13.5).color(theme.text_primary));
+        } else if let Some(h) = trimmed.strip_prefix("# ") {
+            ui.label(RichText::new(h).strong().size(15.0).color(theme.text_primary));
+        } else if let Some(q) = trimmed.strip_prefix("> ") {
+            ui.label(RichText::new(format!("│ {q}")).italics().size(11.5).color(theme.text_muted));
+        } else if let Some(b) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            ui.label(RichText::new(format!("• {b}")).size(11.5).color(theme.text_secondary));
+        } else if trimmed.is_empty() {
+            ui.add_space(4.0);
+        } else {
+            ui.label(RichText::new(trimmed).size(11.5).color(theme.text_secondary));
+        }
+    }
 }
 
 fn metadata_row(ui: &mut egui::Ui, theme: &AppTheme, key: &str, value: &str) {

@@ -2,6 +2,7 @@ use crate::i18n::Lang;
 use chrono::{DateTime, Datelike, Local};
 use md5::Md5;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fs::{self, File};
@@ -84,7 +85,7 @@ pub struct FileEntry {
 }
 
 /// Active sort column in the central table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortColumn {
     Name,
     Modified,
@@ -92,7 +93,7 @@ pub enum SortColumn {
     Kind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SortState {
     pub column: SortColumn,
     pub ascending: bool,
@@ -671,7 +672,7 @@ pub fn build_global_index(roots: &[PathBuf], cap: usize) -> Vec<IndexedItem> {
             .flatten()
         {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            if name.starts_with('.') || is_heavy_auto_skip_folder(&name) {
                 continue;
             }
             let is_dir = entry.file_type().is_dir();
@@ -688,6 +689,218 @@ pub fn build_global_index(roots: &[PathBuf], cap: usize) -> Vec<IndexedItem> {
         }
     }
     out
+}
+
+fn global_index_cache_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("endfex").join("global_index.tsv"))
+}
+
+/// Persists the global search index in a compact TSV file for instant startup search.
+pub fn save_global_index(items: &[IndexedItem]) {
+    let Some(path) = global_index_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(mut file) = File::create(path) else {
+        return;
+    };
+    for item in items {
+        let kind = if item.is_dir { 'D' } else { 'F' };
+        let path_s = item.path.to_string_lossy();
+        if !item.name.contains('\t') && !item.name.contains('\n') && !path_s.contains('\n') {
+            let _ = writeln!(file, "{kind}\t{}\t{path_s}", item.name);
+        }
+    }
+}
+
+/// Loads previously persisted global search index items from disk.
+pub fn load_global_index() -> Vec<IndexedItem> {
+    let Some(path) = global_index_cache_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(4096);
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(k), Some(name), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        out.push(IndexedItem {
+            name: name.to_owned(),
+            name_lower: name.to_lowercase(),
+            path: PathBuf::from(p),
+            is_dir: k == "D",
+        });
+    }
+    out
+}
+
+/// Reads up to `max_bytes` from a binary file and formats a compact hex + ASCII preview.
+pub fn read_hex_snippet(path: &Path, max_bytes: usize) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    for (row, chunk) in buf[..n].chunks(16).enumerate() {
+        out.push_str(&format!("{:04X}: ", row * 16));
+        for i in 0..16 {
+            if let Some(b) = chunk.get(i) {
+                out.push_str(&format!("{b:02X} "));
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push(' ');
+        for &b in chunk {
+            let ch = if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '.'
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// Evaluates structured search operators (`ext:pdf`, `size:>1mb`, `kind:image`) plus remaining text.
+pub fn filter_entry_by_operators(entry: &FileEntry, query: &str) -> (bool, String) {
+    let mut text_parts = Vec::new();
+    for token in query.split_whitespace() {
+        if let Some(ext) = token.strip_prefix("ext:") {
+            let wanted = ext.trim_start_matches('.').to_ascii_lowercase();
+            let got = entry
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if got != wanted {
+                return (false, String::new());
+            }
+        } else if let Some(kind_s) = token.strip_prefix("kind:") {
+            let ok = match kind_s.to_ascii_lowercase().as_str() {
+                "folder" | "dir" => entry.is_dir,
+                "image" | "img" => entry.kind == FileKind::Image,
+                "pdf" => entry.kind == FileKind::Pdf,
+                "doc" | "document" => matches!(
+                    entry.kind,
+                    FileKind::Document | FileKind::Pdf | FileKind::Text
+                ),
+                "archive" | "zip" => entry.kind == FileKind::Archive,
+                "video" => entry.kind == FileKind::Video,
+                "audio" => entry.kind == FileKind::Audio,
+                _ => true,
+            };
+            if !ok {
+                return (false, String::new());
+            }
+        } else if let Some(sz) = token.strip_prefix("size:>") {
+            if let Some(min_b) = parse_size_filter(sz)
+                && entry.size_bytes < min_b
+            {
+                return (false, String::new());
+            }
+        } else if let Some(sz) = token.strip_prefix("size:<") {
+            if let Some(max_b) = parse_size_filter(sz)
+                && entry.size_bytes > max_b
+            {
+                return (false, String::new());
+            }
+        } else {
+            text_parts.push(token);
+        }
+    }
+    (true, text_parts.join(" "))
+}
+
+fn parse_size_filter(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(v) = s.strip_suffix("gb") {
+        v.trim().parse::<u64>().ok().map(|n| n * 1024 * 1024 * 1024)
+    } else if let Some(v) = s.strip_suffix("mb") {
+        v.trim().parse::<u64>().ok().map(|n| n * 1024 * 1024)
+    } else if let Some(v) = s.strip_suffix("kb") {
+        v.trim().parse::<u64>().ok().map(|n| n * 1024)
+    } else {
+        s.strip_suffix('b').unwrap_or(&s).trim().parse::<u64>().ok()
+    }
+}
+
+/// Converts an image file to `target_ext` (`png`, `jpg`, or `webp`) using a non-colliding name.
+pub fn convert_image_format(src: &Path, target_ext: &str) -> io::Result<PathBuf> {
+    let img = image::open(src).map_err(|e| io::Error::other(e.to_string()))?;
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("converted");
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let dst = unique_destination(parent, &format!("{stem}.{target_ext}"));
+    img.save(&dst).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(dst)
+}
+
+/// Runs `git status --porcelain` for `dir` and returns a map of absolute paths -> status char.
+pub fn detect_git_statuses(dir: &Path) -> std::collections::HashMap<PathBuf, char> {
+    let mut map = std::collections::HashMap::new();
+    let Some(_) = detect_git_branch(dir) else {
+        return map;
+    };
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["status", "--porcelain", "-u"])
+        .current_dir(dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = cmd.output() else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    let mut root_cmd = std::process::Command::new("git");
+    root_cmd.args(["rev-parse", "--show-toplevel"]).current_dir(dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        root_cmd.creation_flags(0x0800_0000);
+    }
+    let repo_root = root_cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_owned()))
+        .unwrap_or_else(|| dir.to_path_buf());
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = line.as_bytes();
+        let ch = if code[0] == b'?' {
+            '?'
+        } else if code[0] == b'A' || code[1] == b'A' {
+            'A'
+        } else if code[0] == b'D' || code[1] == b'D' {
+            'D'
+        } else {
+            'M'
+        };
+        let rel = line[3..].trim().trim_matches('"');
+        map.insert(repo_root.join(rel), ch);
+    }
+    map
 }
 
 /// Detects the current Git branch by reading `.git/HEAD` in `dir` or its ancestors.
@@ -1008,6 +1221,55 @@ pub fn compress_to_zip(sources: &[PathBuf], zip_path: &Path) -> io::Result<()> {
 }
 
 /// Extracts a `.zip` archive into `target_dir` safely (preventing zip-slip traversal).
+/// Extracts `.zip` using native `zip` crate, `.tar*` via system `tar`, and `.7z`/`.rar` via CLI if installed.
+pub fn extract_archive_here(archive_path: &Path, target_dir: &Path) -> io::Result<usize> {
+    let ext = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "zip" {
+        return extract_zip_here(archive_path, target_dir);
+    }
+    if matches!(ext.as_str(), "tar" | "gz" | "tgz" | "xz" | "bz2") {
+        let status = std::process::Command::new("tar")
+            .arg("-xf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(target_dir)
+            .status()?;
+        if status.success() {
+            return Ok(fs::read_dir(target_dir).map(|r| r.count()).unwrap_or(1));
+        }
+        return Err(io::Error::other("tar extraction failed"));
+    }
+    if ext == "7z" {
+        let status = std::process::Command::new("7z")
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", target_dir.display()))
+            .arg(archive_path)
+            .status()?;
+        if status.success() {
+            return Ok(fs::read_dir(target_dir).map(|r| r.count()).unwrap_or(1));
+        }
+        return Err(io::Error::other("7z extraction failed"));
+    }
+    if ext == "rar" {
+        let status = std::process::Command::new("unrar")
+            .arg("x")
+            .arg("-y")
+            .arg(archive_path)
+            .arg(target_dir)
+            .status()?;
+        if status.success() {
+            return Ok(fs::read_dir(target_dir).map(|r| r.count()).unwrap_or(1));
+        }
+        return Err(io::Error::other("unrar extraction failed"));
+    }
+    Err(io::Error::other(format!("Unsupported archive format: .{ext}")))
+}
+
 pub fn extract_zip_here(zip_path: &Path, target_dir: &Path) -> io::Result<usize> {
     let file = File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file).map_err(io::Error::other)?;
@@ -1119,7 +1381,52 @@ pub fn list_disks() -> Vec<DiskInfo> {
         });
     }
     out.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+
+    #[cfg(windows)]
+    {
+        for net_drive in list_mapped_network_drives() {
+            if !out.iter().any(|d| d.mount_point == net_drive.mount_point) {
+                out.push(net_drive);
+            }
+        }
+        out.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+    }
+
     out
+}
+
+#[cfg(windows)]
+fn list_mapped_network_drives() -> Vec<DiskInfo> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDriveStringsW(len: u32, buf: *mut u16) -> u32;
+        fn GetDriveTypeW(root_path: *const u16) -> u32;
+    }
+    const DRIVE_REMOTE: u32 = 4;
+    let mut buf = vec![0u16; 512];
+    let n = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) };
+    if n == 0 || n as usize >= buf.len() {
+        return Vec::new();
+    }
+    let mut drives = Vec::new();
+    for slice in buf[..n as usize].split(|&c| c == 0) {
+        if slice.is_empty() {
+            continue;
+        }
+        let wide: Vec<u16> = slice.iter().copied().chain(std::iter::once(0)).collect();
+        let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if dtype == DRIVE_REMOTE {
+            let s = String::from_utf16_lossy(slice);
+            let label = format!("Network ({})", s.trim_end_matches('\\'));
+            drives.push(DiskInfo {
+                name: label,
+                mount_point: PathBuf::from(&s),
+                total_bytes: 0,
+                available_bytes: 0,
+            });
+        }
+    }
+    drives
 }
 
 /// Finds the disk matching `current_path` by longest mount-point prefix.
@@ -1150,6 +1457,39 @@ pub fn detect_onedrive_dir() -> Option<PathBuf> {
     None
 }
 
+/// Organizes top-level image files in `dir` into `YYYY-MM` subfolders by modified date.
+pub fn organize_screenshots_by_month(dir: &Path) -> usize {
+    let Ok(read) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut moved = 0usize;
+    for item in read.flatten() {
+        let p = item.path();
+        if !p.is_file() || classify_path(&p, false) != FileKind::Image {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let modified = item
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or_else(SystemTime::now);
+        let dt: DateTime<Local> = modified.into();
+        let bucket = format!("{:04}-{:02}", dt.year(), dt.month());
+        let target_dir = dir.join(bucket);
+        if fs::create_dir_all(&target_dir).is_err() {
+            continue;
+        }
+        let dst = unique_destination(&target_dir, name);
+        if fs::rename(&p, &dst).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
+}
+
 /// Generates a non-colliding destination path (`name (1).ext`) inside `target_dir`.
 pub fn unique_destination(target_dir: &Path, file_name: &str) -> PathBuf {
     let candidate = target_dir.join(file_name);
@@ -1176,19 +1516,53 @@ pub fn unique_destination(target_dir: &Path, file_name: &str) -> PathBuf {
     candidate
 }
 
-/// Recursively copies a file or directory to `dst`.
-pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+/// Recursively copies a file or directory to `dst` with chunked progress and cancellation.
+pub fn copy_recursive_with_progress(
+    src: &Path,
+    dst: &Path,
+    on_bytes: &mut dyn FnMut(u64),
+    is_cancelled: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    if is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+    }
     if src.is_dir() {
         fs::create_dir_all(dst)?;
         for item in fs::read_dir(src)? {
             let entry = item?;
             let child_dst = dst.join(entry.file_name());
-            copy_recursive(&entry.path(), &child_dst)?;
+            copy_recursive_with_progress(&entry.path(), &child_dst, on_bytes, is_cancelled)?;
         }
     } else {
-        fs::copy(src, dst)?;
+        let file_len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+        if file_len <= 512 * 1024 {
+            fs::copy(src, dst)?;
+            on_bytes(file_len);
+        } else {
+            let mut reader = File::open(src)?;
+            let mut writer = File::create(dst)?;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                if is_cancelled() {
+                    drop(writer);
+                    let _ = fs::remove_file(dst);
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                }
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&buf[..n])?;
+                on_bytes(n as u64);
+            }
+        }
     }
     Ok(())
+}
+
+/// Recursively copies a file or directory to `dst`.
+pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_recursive_with_progress(src, dst, &mut |_| {}, &|| false)
 }
 
 /// Moves a file or directory, falling back to copy + remove across volumes.
@@ -1311,5 +1685,54 @@ mod tests {
         assert_eq!(classify_date_group(Some(yesterday)), DateGroup::Yesterday);
         let old = now - std::time::Duration::from_secs(90 * 24 * 3600);
         assert_eq!(classify_date_group(Some(old)), DateGroup::Older);
+    }
+
+    #[test]
+    fn filters_entries_with_search_operators() {
+        let entry = FileEntry {
+            name: "report.pdf".into(),
+            name_lower: "report.pdf".into(),
+            path: PathBuf::from("report.pdf"),
+            is_dir: false,
+            is_hidden: false,
+            is_symlink: false,
+            is_broken_symlink: false,
+            symlink_target: None,
+            size_bytes: 2 * 1024 * 1024,
+            item_count: None,
+            modified: None,
+            modified_label: String::new(),
+            size_label: String::new(),
+            kind: FileKind::Pdf,
+        };
+        let (ok, rest) = filter_entry_by_operators(&entry, "ext:pdf size:>1mb rep");
+        assert!(ok);
+        assert_eq!(rest, "rep");
+        let (ok_fail, _) = filter_entry_by_operators(&entry, "ext:png");
+        assert!(!ok_fail);
+        let (ok_sz, _) = filter_entry_by_operators(&entry, "size:>10mb");
+        assert!(!ok_sz);
+    }
+
+    #[test]
+    fn reads_hex_snippet_from_binary_file() {
+        let p = std::env::temp_dir().join(format!("endfex_hex_{}.bin", std::process::id()));
+        fs::write(&p, b"ABCD\x00\xFF").unwrap();
+        let hex = read_hex_snippet(&p, 64).unwrap();
+        assert!(hex.starts_with("0000: 41 42 43 44 00 FF"));
+        assert!(hex.contains("ABCD.."));
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn organizes_screenshots_into_year_month_folders() {
+        let dir = std::env::temp_dir().join(format!("endfex_ss_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("shot.png"), b"png").unwrap();
+        let moved = organize_screenshots_by_month(&dir);
+        assert_eq!(moved, 1);
+        assert!(!dir.join("shot.png").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

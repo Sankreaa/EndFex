@@ -364,6 +364,13 @@ impl Lang {
         }
     }
 
+    pub fn open_with(self) -> &'static str {
+        match self {
+            Self::En => "Open With...",
+            Self::Id => "Buka Dengan...",
+        }
+    }
+
     pub fn save(self) -> &'static str {
         match self {
             Self::En => "Save",

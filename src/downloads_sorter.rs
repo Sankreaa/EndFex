@@ -170,7 +170,12 @@ impl DownloadsAutoSorter {
                 let mut pending: HashMap<PathBuf, (Instant, u8)> = HashMap::new();
 
                 loop {
-                    match fs_rx.recv_timeout(Duration::from_millis(350)) {
+                    let ev_res = if pending.is_empty() {
+                        fs_rx.recv().map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected)
+                    } else {
+                        fs_rx.recv_timeout(Duration::from_millis(250))
+                    };
+                    match ev_res {
                         Ok(Ok(ev)) if !ev.kind.is_access() => {
                             if enabled_bg.load(Ordering::Relaxed) {
                                 for p in ev.paths {

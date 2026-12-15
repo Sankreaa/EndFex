@@ -48,8 +48,13 @@ pub fn load_thumbnail_rgba(path: &Path, target_px: u32) -> Option<(usize, usize,
         return None;
     }
 
+    if let Some(cached) = read_disk_thumb_cache(path, target_px) {
+        return Some(cached);
+    }
+
     #[cfg(windows)]
     if let Some(res) = win_thumb::extract_shell_thumbnail(path, target_px) {
+        write_disk_thumb_cache(path, target_px, &res.0, &res.1, &res.2);
         return Some(res);
     }
 
@@ -68,10 +73,83 @@ pub fn load_thumbnail_rgba(path: &Path, target_px: u32) -> Option<(usize, usize,
         };
         let rgba_img = thumb.to_rgba8();
         let (w, h) = rgba_img.dimensions();
-        return Some((w as usize, h as usize, rgba_img.into_raw()));
+        let res = (w as usize, h as usize, rgba_img.into_raw());
+        write_disk_thumb_cache(path, target_px, &res.0, &res.1, &res.2);
+        return Some(res);
     }
 
     None
+}
+
+fn thumb_cache_file(path: &Path, target_px: u32) -> Option<PathBuf> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{}|{}|{}|{}", path.to_string_lossy(), meta.len(), mtime, target_px);
+    let hash = blake3::hash(key.as_bytes()).to_hex().to_string();
+    dirs::cache_dir().map(|d| d.join("endfex").join("thumbs").join(format!("{hash}.bin")))
+}
+
+fn read_disk_thumb_cache(path: &Path, target_px: u32) -> Option<(usize, usize, Vec<u8>)> {
+    let cache_path = thumb_cache_file(path, target_px)?;
+    let bytes = fs::read(cache_path).ok()?;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let w = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let expected = w.checked_mul(h)?.checked_mul(4)?;
+    if bytes.len() != 8 + expected {
+        return None;
+    }
+    Some((w, h, bytes[8..].to_vec()))
+}
+
+fn write_disk_thumb_cache(path: &Path, target_px: u32, w: &usize, h: &usize, rgba: &[u8]) {
+    let Some(cache_path) = thumb_cache_file(path, target_px) else {
+        return;
+    };
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+        prune_disk_thumb_cache(parent);
+    }
+    let mut out = Vec::with_capacity(8 + rgba.len());
+    out.extend_from_slice(&(*w as u32).to_le_bytes());
+    out.extend_from_slice(&(*h as u32).to_le_bytes());
+    out.extend_from_slice(rgba);
+    let _ = fs::write(cache_path, out);
+}
+
+fn prune_disk_thumb_cache(dir: &Path) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static WRITES: AtomicU32 = AtomicU32::new(0);
+    // Check at most once every 32 writes so normal caching has zero directory-scan overhead.
+    if !WRITES.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
+        return;
+    }
+    let Ok(read) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = read
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let m = e.metadata().ok()?.modified().ok()?;
+            Some((m, p))
+        })
+        .collect();
+    if files.len() <= 500 {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let remove_count = files.len().saturating_sub(350);
+    for (_, p) in files.into_iter().take(remove_count) {
+        let _ = fs::remove_file(p);
+    }
 }
 
 #[cfg(windows)]

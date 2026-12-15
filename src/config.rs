@@ -1,3 +1,4 @@
+use crate::fs_ops::SortState;
 use crate::i18n::Lang;
 use crate::ui::theme::{AccentColor, ThemeMode};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,13 @@ pub struct AppConfig {
     pub saved_active_tab: usize,
     pub saved_split_path: Option<PathBuf>,
     pub workspaces: BTreeMap<String, Vec<PathBuf>>,
+    pub folder_view_modes: BTreeMap<PathBuf, ViewMode>,
+    pub folder_sorts: BTreeMap<PathBuf, SortState>,
+    pub folder_colors: BTreeMap<PathBuf, String>,
+    pub saved_searches: Vec<(String, String)>,
+    pub vim_mode: bool,
+    pub window_width: f32,
+    pub window_height: f32,
 }
 
 impl Default for AppConfig {
@@ -58,12 +66,25 @@ impl Default for AppConfig {
             saved_active_tab: 0,
             saved_split_path: None,
             workspaces: BTreeMap::new(),
+            folder_view_modes: BTreeMap::new(),
+            folder_sorts: BTreeMap::new(),
+            folder_colors: BTreeMap::new(),
+            saved_searches: Vec::new(),
+            vim_mode: false,
+            window_width: 1160.0,
+            window_height: 720.0,
         }
     }
 }
 
 impl AppConfig {
     fn config_path() -> Option<PathBuf> {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+            && exe_dir.join("portable").exists()
+        {
+            return Some(exe_dir.join("config.json"));
+        }
         dirs::config_dir().map(|d| d.join("endfex").join("config.json"))
     }
 
