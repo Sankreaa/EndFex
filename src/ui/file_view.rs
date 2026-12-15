@@ -1,0 +1,664 @@
+use crate::config::{Density, ViewMode};
+use crate::fs_ops::{FileEntry, SortColumn, SortState};
+use crate::i18n::Lang;
+use crate::ui::icons::draw_file_kind_icon;
+use crate::ui::sidebar::tag_color;
+use crate::ui::theme::AppTheme;
+use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Sense, Vec2, pos2};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+pub enum FileViewAction {
+    SelectSingle(usize),
+    SelectToggle(usize),
+    SelectRange(usize),
+    Open(PathBuf, bool),
+    OpenInNewTab(PathBuf),
+    ChangeSort(SortColumn),
+    ContextCopy(Vec<PathBuf>),
+    ContextCut(Vec<PathBuf>),
+    ContextPaste,
+    ContextRename(PathBuf, String),
+    ContextBulkRename(Vec<PathBuf>),
+    ContextDelete(Vec<PathBuf>),
+    ContextNewFolder,
+    ContextCopyPath(PathBuf),
+    ContextOpenTerminal(PathBuf),
+    ContextPinSidebar(PathBuf, bool),
+    ContextCompressZip(Vec<PathBuf>),
+    ContextExtractZip(PathBuf),
+    ContextProperties(PathBuf),
+    ContextSetTag(Vec<PathBuf>, Option<String>),
+    QuickLook(usize),
+    Refresh,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_file_view(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    lang: Lang,
+    view_mode: ViewMode,
+    density: Density,
+    col_widths: &mut [f32; 3],
+    entries: &[FileEntry],
+    visible_indices: &[usize],
+    selected_indices: &BTreeSet<usize>,
+    custom_pins: &[PathBuf],
+    file_tags: &BTreeMap<PathBuf, String>,
+    sort: SortState,
+    loading: bool,
+    error: Option<&str>,
+    has_clipboard: bool,
+) -> Option<FileViewAction> {
+    let mut action = None;
+    let avail_w = ui.available_width();
+
+    if view_mode == ViewMode::List {
+        let col_mod_w = col_widths[0];
+        let col_size_w = col_widths[1];
+        let col_kind_w = col_widths[2];
+        let col_name_w = (avail_w - col_kind_w - col_size_w - col_mod_w - 38.0).max(140.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(12.0);
+            if header_cell(ui, theme, lang.col_name(), col_name_w, SortColumn::Name, sort) {
+                action = Some(FileViewAction::ChangeSort(SortColumn::Name));
+            }
+            col_divider(ui, theme, &mut col_widths[0], -1.0, 75.0..=220.0);
+            if header_cell(ui, theme, lang.col_modified(), col_mod_w, SortColumn::Modified, sort) {
+                action = Some(FileViewAction::ChangeSort(SortColumn::Modified));
+            }
+            col_divider(ui, theme, &mut col_widths[1], -1.0, 65.0..=200.0);
+            if header_cell(ui, theme, lang.col_size(), col_size_w, SortColumn::Size, sort) {
+                action = Some(FileViewAction::ChangeSort(SortColumn::Size));
+            }
+            col_divider(ui, theme, &mut col_widths[2], -1.0, 65.0..=180.0);
+            if header_cell(ui, theme, lang.col_kind(), col_kind_w, SortColumn::Kind, sort) {
+                action = Some(FileViewAction::ChangeSort(SortColumn::Kind));
+            }
+        });
+        ui.add_space(2.0);
+        ui.separator();
+    }
+
+    if let Some(err) = error {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(err).color(theme.danger).size(13.5));
+            ui.add_space(8.0);
+            if ui.button(lang.reload()).clicked() {
+                action = Some(FileViewAction::Refresh);
+            }
+        });
+        return action;
+    }
+
+    if loading && entries.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.spinner();
+            ui.add_space(6.0);
+            ui.label(RichText::new(lang.loading_folder()).color(theme.text_secondary));
+        });
+        return action;
+    }
+
+    if visible_indices.is_empty() {
+        ui.add_space(32.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(lang.empty_folder())
+                    .color(theme.text_muted)
+                    .size(13.5),
+            );
+        });
+        return action;
+    }
+
+    match view_mode {
+        ViewMode::List => {
+            show_list_rows(
+                ui,
+                theme,
+                lang,
+                density,
+                col_widths,
+                entries,
+                visible_indices,
+                selected_indices,
+                custom_pins,
+                file_tags,
+                has_clipboard,
+                avail_w,
+                &mut action,
+            );
+        }
+        ViewMode::Grid => {
+            show_grid_rows(
+                ui,
+                theme,
+                lang,
+                entries,
+                visible_indices,
+                selected_indices,
+                custom_pins,
+                has_clipboard,
+                avail_w,
+                &mut action,
+            );
+        }
+        ViewMode::Treemap => {}
+    }
+
+    action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_list_rows(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    lang: Lang,
+    density: Density,
+    col_widths: &[f32; 3],
+    entries: &[FileEntry],
+    visible_indices: &[usize],
+    selected_indices: &BTreeSet<usize>,
+    custom_pins: &[PathBuf],
+    file_tags: &BTreeMap<PathBuf, String>,
+    has_clipboard: bool,
+    avail_w: f32,
+    action: &mut Option<FileViewAction>,
+) {
+    let col_mod_w = col_widths[0];
+    let col_size_w = col_widths[1];
+    let col_kind_w = col_widths[2];
+    let col_name_w = (avail_w - col_kind_w - col_size_w - col_mod_w - 38.0).max(140.0);
+    let max_size = visible_indices
+        .iter()
+        .map(|&i| entries[i].size_bytes)
+        .max()
+        .unwrap_or(0);
+
+    let row_height = match density {
+        Density::Compact => 26.0,
+        Density::Comfortable => 36.0,
+    };
+    egui::ScrollArea::vertical()
+        .id_salt("file_table_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, visible_indices.len(), |ui, row_range| {
+            for row_pos in row_range {
+                let entry_idx = visible_indices[row_pos];
+                let entry = &entries[entry_idx];
+                let is_selected = selected_indices.contains(&entry_idx);
+
+                let (rect, resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), row_height),
+                    Sense::click(),
+                );
+
+                if is_selected {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(8), theme.bg_selected);
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
+                }
+
+                let icon_rect = egui::Rect::from_center_size(
+                    pos2(rect.left() + 24.0, rect.center().y),
+                    Vec2::splat(17.0),
+                );
+                draw_file_kind_icon(ui.painter(), icon_rect, entry.kind, theme, 1.4);
+
+                let font = FontId::proportional(13.0);
+                let mut name_x = rect.left() + 44.0;
+                if let Some(tag) = file_tags.get(&entry.path) {
+                    ui.painter().circle_filled(
+                        pos2(name_x + 4.0, rect.center().y),
+                        3.5,
+                        tag_color(tag),
+                    );
+                    name_x += 12.0;
+                }
+                let max_name = (col_name_w - (name_x - rect.left()) - 6.0).max(40.0);
+                let name_color = if entry.is_hidden {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                };
+                let name_galley =
+                    ui.painter()
+                        .layout(entry.name.clone(), font.clone(), name_color, max_name);
+                ui.painter().galley(
+                    pos2(name_x, rect.center().y - name_galley.size().y * 0.5),
+                    name_galley,
+                    name_color,
+                );
+
+                let mut x = rect.left() + 12.0 + col_name_w;
+                draw_cell_text(
+                    ui,
+                    &entry.modified_label,
+                    x,
+                    rect.center().y,
+                    theme.text_secondary,
+                    &font,
+                );
+                x += col_mod_w;
+                if max_size > 0 && entry.size_bytes > 0 {
+                    let ratio = (entry.size_bytes as f64 / max_size as f64).clamp(0.03, 1.0) as f32;
+                    let bar_rect = egui::Rect::from_min_size(
+                        pos2(x + 4.0, rect.center().y - 9.0),
+                        Vec2::new((col_size_w - 10.0).max(8.0) * ratio, 18.0),
+                    );
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        CornerRadius::same(4),
+                        theme.accent.linear_multiply(0.16),
+                    );
+                }
+                draw_cell_text(
+                    ui,
+                    &entry.size_label,
+                    x,
+                    rect.center().y,
+                    theme.text_secondary,
+                    &font,
+                );
+                x += col_size_w;
+                draw_cell_text(
+                    ui,
+                    entry.kind.label(lang),
+                    x,
+                    rect.center().y,
+                    theme.text_secondary,
+                    &font,
+                );
+
+                // Hover Quick-Actions on the right edge of the row
+                if resp.hovered() {
+                    let ql_rect = egui::Rect::from_center_size(
+                        pos2(rect.right() - 42.0, rect.center().y),
+                        Vec2::new(22.0, 20.0),
+                    );
+                    let cp_rect = egui::Rect::from_center_size(
+                        pos2(rect.right() - 18.0, rect.center().y),
+                        Vec2::new(22.0, 20.0),
+                    );
+                    let ql_hov = ui.rect_contains_pointer(ql_rect);
+                    let cp_hov = ui.rect_contains_pointer(cp_rect);
+                    ui.painter().rect_filled(
+                        ql_rect,
+                        CornerRadius::same(4),
+                        if ql_hov { theme.bg_selected } else { theme.bg_surface },
+                    );
+                    ui.painter().rect_filled(
+                        cp_rect,
+                        CornerRadius::same(4),
+                        if cp_hov { theme.bg_selected } else { theme.bg_surface },
+                    );
+                    ui.painter().text(
+                        ql_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Q",
+                        FontId::proportional(10.5),
+                        theme.text_primary,
+                    );
+                    ui.painter().text(
+                        cp_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "C",
+                        FontId::proportional(10.5),
+                        theme.text_primary,
+                    );
+                    if resp.clicked() && ql_hov {
+                        *action = Some(FileViewAction::QuickLook(entry_idx));
+                        continue;
+                    }
+                    if resp.clicked() && cp_hov {
+                        *action = Some(FileViewAction::ContextCopyPath(entry.path.clone()));
+                        continue;
+                    }
+                }
+
+                if !is_selected {
+                    ui.painter().line_segment(
+                        [
+                            pos2(rect.left() + 10.0, rect.bottom()),
+                            pos2(rect.right() - 10.0, rect.bottom()),
+                        ],
+                        egui::Stroke::new(0.5, theme.border.linear_multiply(0.45)),
+                    );
+                }
+
+                handle_item_interaction(
+                    ui,
+                    &resp,
+                    entry_idx,
+                    entry,
+                    entries,
+                    selected_indices,
+                    custom_pins,
+                    has_clipboard,
+                    lang,
+                    theme,
+                    action,
+                );
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_grid_rows(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    lang: Lang,
+    entries: &[FileEntry],
+    visible_indices: &[usize],
+    selected_indices: &BTreeSet<usize>,
+    custom_pins: &[PathBuf],
+    has_clipboard: bool,
+    avail_w: f32,
+    action: &mut Option<FileViewAction>,
+) {
+    let cell_w = 114.0;
+    let cell_h = 108.0;
+    let cols = ((avail_w / (cell_w + 8.0)).floor() as usize).max(2);
+    let num_rows = visible_indices.len().div_ceil(cols);
+
+    egui::ScrollArea::vertical()
+        .id_salt("file_grid_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, cell_h, num_rows, |ui, row_range| {
+            for row in row_range {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let start = row * cols;
+                    let end = (start + cols).min(visible_indices.len());
+                    for &entry_idx in &visible_indices[start..end] {
+                        let entry = &entries[entry_idx];
+                        let is_selected = selected_indices.contains(&entry_idx);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(cell_w, cell_h),
+                            Sense::click(),
+                        );
+                        if is_selected {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(10), theme.bg_selected);
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(10), theme.bg_hover);
+                        }
+
+                        let icon_rect = egui::Rect::from_center_size(
+                            pos2(rect.center().x, rect.top() + 38.0),
+                            Vec2::splat(42.0),
+                        );
+                        draw_file_kind_icon(ui.painter(), icon_rect, entry.kind, theme, 1.8);
+
+                        let name_color = if entry.is_hidden {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        };
+                        let galley = ui.painter().layout(
+                            entry.name.clone(),
+                            FontId::proportional(12.0),
+                            name_color,
+                            cell_w - 14.0,
+                        );
+                        let gx = (rect.center().x - galley.size().x * 0.5)
+                            .max(rect.left() + 7.0);
+                        ui.painter()
+                            .galley(pos2(gx, rect.top() + 68.0), galley, name_color);
+
+                        handle_item_interaction(
+                            ui,
+                            &resp,
+                            entry_idx,
+                            entry,
+                            entries,
+                            selected_indices,
+                            custom_pins,
+                            has_clipboard,
+                            lang,
+                            theme,
+                            action,
+                        );
+                    }
+                });
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_item_interaction(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    entry_idx: usize,
+    entry: &FileEntry,
+    entries: &[FileEntry],
+    selected_indices: &BTreeSet<usize>,
+    custom_pins: &[PathBuf],
+    has_clipboard: bool,
+    lang: Lang,
+    theme: &AppTheme,
+    action: &mut Option<FileViewAction>,
+) {
+    if resp.clicked() {
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+        if shift {
+            *action = Some(FileViewAction::SelectRange(entry_idx));
+        } else if ctrl {
+            *action = Some(FileViewAction::SelectToggle(entry_idx));
+        } else {
+            *action = Some(FileViewAction::SelectSingle(entry_idx));
+        }
+    }
+    if resp.double_clicked() {
+        *action = Some(FileViewAction::Open(entry.path.clone(), entry.is_dir));
+    }
+    if resp.middle_clicked() && entry.is_dir {
+        *action = Some(FileViewAction::OpenInNewTab(entry.path.clone()));
+    }
+
+    let targets: Vec<PathBuf> = if selected_indices.contains(&entry_idx) && selected_indices.len() > 1
+    {
+        selected_indices
+            .iter()
+            .filter_map(|&i| entries.get(i).map(|e| e.path.clone()))
+            .collect()
+    } else {
+        vec![entry.path.clone()]
+    };
+
+    let is_zip = !entry.is_dir
+        && entry
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let is_pinned = custom_pins.contains(&entry.path);
+
+    resp.context_menu(|ui| {
+        if ui.button(lang.open()).clicked() {
+            *action = Some(FileViewAction::Open(entry.path.clone(), entry.is_dir));
+            ui.close();
+        }
+        if entry.is_dir {
+            if ui.button(lang.open_in_new_tab()).clicked() {
+                *action = Some(FileViewAction::OpenInNewTab(entry.path.clone()));
+                ui.close();
+            }
+            if ui.button(lang.open_in_terminal()).clicked() {
+                *action = Some(FileViewAction::ContextOpenTerminal(entry.path.clone()));
+                ui.close();
+            }
+            let pin_lbl = if is_pinned {
+                lang.unpin_from_sidebar()
+            } else {
+                lang.pin_to_sidebar()
+            };
+            if ui.button(pin_lbl).clicked() {
+                *action = Some(FileViewAction::ContextPinSidebar(
+                    entry.path.clone(),
+                    !is_pinned,
+                ));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button(lang.copy_ctx()).clicked() {
+            *action = Some(FileViewAction::ContextCopy(targets.clone()));
+            ui.close();
+        }
+        if ui.button(lang.cut_ctx()).clicked() {
+            *action = Some(FileViewAction::ContextCut(targets.clone()));
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_clipboard, egui::Button::new(lang.paste_ctx()))
+            .clicked()
+        {
+            *action = Some(FileViewAction::ContextPaste);
+            ui.close();
+        }
+        ui.separator();
+        if targets.len() > 1 {
+            if ui.button(lang.bulk_rename_title()).clicked() {
+                *action = Some(FileViewAction::ContextBulkRename(targets.clone()));
+                ui.close();
+            }
+        } else if ui.button(lang.rename_ctx()).clicked() {
+            *action = Some(FileViewAction::ContextRename(
+                entry.path.clone(),
+                entry.name.clone(),
+            ));
+            ui.close();
+        }
+        if ui.button(lang.compress_zip()).clicked() {
+            *action = Some(FileViewAction::ContextCompressZip(targets.clone()));
+            ui.close();
+        }
+        if is_zip && ui.button(lang.extract_here()).clicked() {
+            *action = Some(FileViewAction::ContextExtractZip(entry.path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(lang.new_folder_ctx()).clicked() {
+            *action = Some(FileViewAction::ContextNewFolder);
+            ui.close();
+        }
+        if ui.button(lang.copy_path()).clicked() {
+            *action = Some(FileViewAction::ContextCopyPath(entry.path.clone()));
+            ui.close();
+        }
+        ui.menu_button(lang.tags_section(), |ui| {
+            for key in ["important", "work", "review", "done"] {
+                if ui.button(lang.tag_label(key)).clicked() {
+                    *action = Some(FileViewAction::ContextSetTag(
+                        targets.clone(),
+                        Some(key.to_owned()),
+                    ));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button(lang.clear_tag()).clicked() {
+                *action = Some(FileViewAction::ContextSetTag(targets.clone(), None));
+                ui.close();
+            }
+        });
+        if ui.button(lang.properties_label()).clicked() {
+            *action = Some(FileViewAction::ContextProperties(entry.path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(RichText::new(lang.delete_ctx()).color(theme.danger))
+            .clicked()
+        {
+            *action = Some(FileViewAction::ContextDelete(targets.clone()));
+            ui.close();
+        }
+    });
+}
+
+fn col_divider(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    width: &mut f32,
+    dir: f32,
+    bounds: std::ops::RangeInclusive<f32>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(6.0, 22.0), Sense::drag());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let col = if resp.hovered() || resp.dragged() {
+        theme.accent
+    } else {
+        theme.border
+    };
+    ui.painter().line_segment(
+        [
+            pos2(rect.center().x, rect.top() + 4.0),
+            pos2(rect.center().x, rect.bottom() - 4.0),
+        ],
+        egui::Stroke::new(1.0, col),
+    );
+    if resp.dragged() {
+        *width = (*width + resp.drag_delta().x * dir).clamp(*bounds.start(), *bounds.end());
+    }
+}
+
+fn header_cell(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    label: &str,
+    width: f32,
+    col: SortColumn,
+    sort: SortState,
+) -> bool {
+    let text = if sort.column == col {
+        let arrow = if sort.ascending { " ^" } else { " v" };
+        format!("{label}{arrow}")
+    } else {
+        label.to_owned()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), theme.bg_hover);
+    }
+    let col_color = if sort.column == col {
+        theme.text_primary
+    } else {
+        theme.text_secondary
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text, FontId::proportional(12.0), col_color);
+    ui.painter().galley(
+        pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        col_color,
+    );
+    resp.clicked()
+}
+
+fn draw_cell_text(
+    ui: &egui::Ui,
+    text: &str,
+    x: f32,
+    center_y: f32,
+    color: Color32,
+    font: &FontId,
+) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), color);
+    ui.painter()
+        .galley(pos2(x + 8.0, center_y - galley.size().y * 0.5), galley, color);
+}

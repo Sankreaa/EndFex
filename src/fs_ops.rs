@@ -1,0 +1,1033 @@
+use crate::i18n::Lang;
+use chrono::{DateTime, Datelike, Local};
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use sysinfo::Disks;
+use walkdir::WalkDir;
+use zip::write::SimpleFileOptions;
+
+/// Semantic category used for both the "Jenis" column and icon rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileKind {
+    Folder,
+    Pdf,
+    Spreadsheet,
+    Text,
+    Image,
+    Presentation,
+    Archive,
+    Audio,
+    Video,
+    Document,
+    App,
+    Other,
+}
+
+impl FileKind {
+    /// Human-readable localized label.
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::Folder, _) => "Folder",
+            (Self::Pdf, _) => "PDF",
+            (Self::Spreadsheet, _) => "Spreadsheet",
+            (Self::Text, Lang::En) => "Text",
+            (Self::Text, Lang::Id) => "Teks",
+            (Self::Image, Lang::En) => "Image",
+            (Self::Image, Lang::Id) => "Gambar",
+            (Self::Presentation, Lang::En) => "Presentation",
+            (Self::Presentation, Lang::Id) => "Presentasi",
+            (Self::Archive, Lang::En) => "Archive",
+            (Self::Archive, Lang::Id) => "Arsip",
+            (Self::Audio, _) => "Audio",
+            (Self::Video, _) => "Video",
+            (Self::Document, Lang::En) => "Document",
+            (Self::Document, Lang::Id) => "Dokumen",
+            (Self::App, Lang::En) => "Application",
+            (Self::App, Lang::Id) => "Aplikasi",
+            (Self::Other, Lang::En) => "File",
+            (Self::Other, Lang::Id) => "Berkas",
+        }
+    }
+
+    pub fn is_text_previewable(self) -> bool {
+        matches!(self, Self::Text)
+    }
+
+    pub fn is_image_previewable(self) -> bool {
+        matches!(self, Self::Image)
+    }
+}
+
+/// Metadata for a single file or directory entry, preformatted for zero-alloc UI rendering.
+#[derive(Debug, Clone)]
+pub struct FileEntry {
+    pub name: String,
+    pub name_lower: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+    pub size_bytes: u64,
+    pub item_count: Option<usize>,
+    pub modified: Option<SystemTime>,
+    pub modified_label: String,
+    pub size_label: String,
+    pub kind: FileKind,
+}
+
+/// Active sort column in the central table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Name,
+    Modified,
+    Size,
+    Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SortState {
+    pub column: SortColumn,
+    pub ascending: bool,
+}
+
+impl Default for SortState {
+    fn default() -> Self {
+        Self {
+            column: SortColumn::Name,
+            ascending: true,
+        }
+    }
+}
+
+/// Disk capacity information for the sidebar "Komputer ini" section and storage bar.
+#[derive(Debug, Clone)]
+pub struct DiskInfo {
+    pub name: String,
+    pub mount_point: PathBuf,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+impl DiskInfo {
+    pub fn used_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.available_bytes)
+    }
+
+    pub fn used_ratio(&self) -> f32 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+
+    pub fn usage_summary(&self, lang: Lang) -> String {
+        lang.storage_summary(
+            &format_size_gb(self.used_bytes(), lang),
+            &format_size_gb(self.total_bytes, lang),
+        )
+    }
+}
+
+/// Classifies a file extension into its semantic `FileKind`.
+pub fn classify_path(path: &Path, is_dir: bool) -> FileKind {
+    if is_dir {
+        return FileKind::Folder;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("pdf") => FileKind::Pdf,
+        Some("xlsx" | "xls" | "csv" | "ods" | "tsv") => FileKind::Spreadsheet,
+        Some(
+            "txt" | "md" | "markdown" | "log" | "rs" | "toml" | "json" | "yaml" | "yml" | "xml"
+            | "ini" | "cfg" | "conf" | "js" | "ts" | "jsx" | "tsx" | "py" | "html" | "css"
+            | "scss" | "sql" | "sh" | "ps1" | "c" | "cpp" | "h" | "hpp" | "go" | "java",
+        ) => FileKind::Text,
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico") => FileKind::Image,
+        Some("pptx" | "ppt" | "odp" | "key") => FileKind::Presentation,
+        Some("zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso") => {
+            FileKind::Archive
+        }
+        Some("mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "opus") => FileKind::Audio,
+        Some("mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv") => FileKind::Video,
+        Some("docx" | "doc" | "odt" | "rtf") => FileKind::Document,
+        Some("exe" | "msi" | "bat" | "cmd" | "appimage") => FileKind::App,
+        _ => FileKind::Other,
+    }
+}
+
+/// Formats a `SystemTime` using concise localized month abbreviations (e.g. `14 Dec 2026` / `14 Des 2026`).
+pub fn format_modified(time: Option<SystemTime>, lang: Lang) -> String {
+    let Some(t) = time else {
+        return "-".to_owned();
+    };
+    let dt: DateTime<Local> = t.into();
+    let month = match (dt.month(), lang) {
+        (1, _) => "Jan",
+        (2, _) => "Feb",
+        (3, _) => "Mar",
+        (4, _) => "Apr",
+        (5, Lang::En) => "May",
+        (5, Lang::Id) => "Mei",
+        (6, _) => "Jun",
+        (7, _) => "Jul",
+        (8, Lang::En) => "Aug",
+        (8, Lang::Id) => "Agu",
+        (9, _) => "Sep",
+        (10, Lang::En) => "Oct",
+        (10, Lang::Id) => "Okt",
+        (11, _) => "Nov",
+        (12, Lang::En) => "Dec",
+        (12, Lang::Id) => "Des",
+        _ => "",
+    };
+    format!("{} {} {}", dt.day(), month, dt.year())
+}
+
+/// Formats byte sizes with localized decimal separator (`2.4 MB` vs `2,4 MB`).
+pub fn format_size(bytes: u64, lang: Lang) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    let raw = if b >= TB {
+        format!("{:.1} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        return format!("{:.0} KB", (b / KB).round());
+    } else {
+        return format!("{bytes} B");
+    };
+    if lang == Lang::Id {
+        raw.replace('.', ",")
+    } else {
+        raw
+    }
+}
+
+/// Formats disk storage sizes in GB using localized decimal notation.
+pub fn format_size_gb(bytes: u64, lang: Lang) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let gb = bytes as f64 / GB;
+    if gb >= 10.0 || (gb - gb.round()).abs() < 0.05 {
+        format!("{:.0} GB", gb.round())
+    } else {
+        let raw = format!("{:.1} GB", gb);
+        if lang == Lang::Id {
+            raw.replace('.', ",")
+        } else {
+            raw
+        }
+    }
+}
+
+/// Counts immediate children in a folder (capped for speed on huge directories).
+fn count_dir_items_capped(path: &Path, cap: usize) -> Option<usize> {
+    let read = fs::read_dir(path).ok()?;
+    let mut count = 0usize;
+    for entry in read.flatten() {
+        let _ = entry;
+        count += 1;
+        if count >= cap {
+            break;
+        }
+    }
+    Some(count)
+}
+
+/// Checks if a file or directory is hidden (dotfile or Windows FILE_ATTRIBUTE_HIDDEN).
+fn is_entry_hidden(name: &str, meta: Option<&fs::Metadata>) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(m) = meta {
+        use std::os::windows::fs::MetadataExt;
+        if (m.file_attributes() & 0x2) != 0 {
+            return true;
+        }
+    }
+    let _ = meta;
+    false
+}
+
+/// Builds a `FileEntry` from a path + optional metadata.
+pub fn build_file_entry(
+    path: PathBuf,
+    name: String,
+    meta: Option<fs::Metadata>,
+    lang: Lang,
+    count_children: bool,
+) -> FileEntry {
+    let is_dir = meta
+        .as_ref()
+        .map(|m| m.is_dir())
+        .unwrap_or_else(|| path.is_dir());
+    let is_hidden = is_entry_hidden(&name, meta.as_ref());
+    let size_bytes = if is_dir {
+        0
+    } else {
+        meta.as_ref().map(|m| m.len()).unwrap_or(0)
+    };
+    let modified = meta.and_then(|m| m.modified().ok());
+    let item_count = if is_dir && count_children {
+        count_dir_items_capped(&path, 1000)
+    } else {
+        None
+    };
+    let size_label = if is_dir && !count_children {
+        "-".to_owned()
+    } else {
+        format_entry_size(is_dir, item_count, size_bytes, lang)
+    };
+    let kind = classify_path(&path, is_dir);
+    let name_lower = name.to_lowercase();
+    FileEntry {
+        name,
+        name_lower,
+        path,
+        is_dir,
+        is_hidden,
+        size_bytes,
+        item_count,
+        modified,
+        modified_label: format_modified(modified, lang),
+        size_label,
+        kind,
+    }
+}
+
+/// Reads all entries in `dir` using `DirEntry::metadata()` (zero extra syscalls on Windows).
+pub fn scan_directory(dir: &Path, lang: Lang) -> io::Result<Vec<FileEntry>> {
+    let mut entries = Vec::with_capacity(128);
+    for item in fs::read_dir(dir)? {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata().ok();
+        entries.push(build_file_entry(path, name, meta, lang, false));
+    }
+    Ok(entries)
+}
+
+/// Searches subfolders recursively up to `limit` matches for `query`.
+pub fn deep_search_directory(root: &Path, query: &str, lang: Lang, limit: usize) -> Vec<FileEntry> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for entry in WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(8)
+        .into_iter()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_lowercase().contains(&q) {
+            continue;
+        }
+        let path = entry.path().to_path_buf();
+        let meta = entry.metadata().ok();
+        results.push(build_file_entry(path, name, meta, lang, false));
+        if results.len() >= limit {
+            break;
+        }
+    }
+    results
+}
+
+/// Searches inside text/code files recursively for `needle` (up to 512 KB per file).
+pub fn content_search_directory(root: &Path, needle: &str, lang: Lang, limit: usize) -> Vec<FileEntry> {
+    let q = needle.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for entry in WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(6)
+        .into_iter()
+        .flatten()
+    {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let kind = classify_path(path, false);
+        if !kind.is_text_previewable() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() > 512 * 1024 {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        if raw.to_lowercase().contains(&q) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            results.push(build_file_entry(path.to_path_buf(), name, Some(meta), lang, false));
+            if results.len() >= limit {
+                break;
+            }
+        }
+    }
+    results
+}
+
+/// Sums recursive file sizes across all nested subfolders (skipping symlinks/junctions).
+pub fn compute_folder_size_recursive(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for entry in WalkDir::new(dir)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.path_is_symlink() {
+            continue;
+        }
+        if entry.file_type().is_file()
+            && let Ok(m) = entry.metadata()
+        {
+            total = total.saturating_add(m.len());
+        }
+    }
+    total
+}
+
+#[derive(Debug, Clone)]
+pub struct FileProperties {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub created: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+    pub readonly: bool,
+}
+
+pub fn read_file_properties(path: &Path) -> io::Result<FileProperties> {
+    let meta = fs::metadata(path)?;
+    Ok(FileProperties {
+        path: path.to_path_buf(),
+        is_dir: meta.is_dir(),
+        size_bytes: if meta.is_dir() {
+            compute_folder_size_recursive(path)
+        } else {
+            meta.len()
+        },
+        created: meta.created().ok(),
+        modified: meta.modified().ok(),
+        accessed: meta.accessed().ok(),
+        readonly: meta.permissions().readonly(),
+    })
+}
+
+pub fn set_file_readonly(path: &Path, readonly: bool) -> io::Result<()> {
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_readonly(readonly);
+    fs::set_permissions(path, perms)
+}
+
+/// Plans a 1-click folder organization into category sub-folders without modifying disk yet.
+pub fn plan_smart_cleanup(dir: &Path, lang: Lang) -> Vec<(PathBuf, PathBuf)> {
+    let Ok(read) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut moves = Vec::new();
+    for item in read.flatten() {
+        let path = item.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let kind = classify_path(&path, false);
+        let bucket = match (kind, lang) {
+            (FileKind::Image, Lang::En) => "Images",
+            (FileKind::Image, Lang::Id) => "Gambar",
+            (FileKind::Pdf | FileKind::Document | FileKind::Spreadsheet | FileKind::Presentation | FileKind::Text, Lang::En) => "Documents",
+            (FileKind::Pdf | FileKind::Document | FileKind::Spreadsheet | FileKind::Presentation | FileKind::Text, Lang::Id) => "Dokumen",
+            (FileKind::Archive, Lang::En) => "Archives",
+            (FileKind::Archive, Lang::Id) => "Arsip",
+            (FileKind::Audio | FileKind::Video, _) => "Media",
+            (FileKind::App, Lang::En) => "Installers",
+            (FileKind::App, Lang::Id) => "Aplikasi",
+            (FileKind::Other | FileKind::Folder, Lang::En) => "Others",
+            (FileKind::Other | FileKind::Folder, Lang::Id) => "Lainnya",
+        };
+        let target_dir = dir.join(bucket);
+        let dst = unique_destination(&target_dir, name);
+        moves.push((path, dst));
+    }
+    moves
+}
+
+#[derive(Debug, Clone)]
+pub struct DuplicateGroup {
+    pub size_bytes: u64,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Finds duplicate files in `root` using parallel 3-stage filtering: size -> 4KB head -> BLAKE3.
+pub fn find_duplicates(root: &Path) -> Vec<DuplicateGroup> {
+    use std::collections::HashMap;
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    for entry in WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(8)
+        .into_iter()
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        if len == 0 || len > 512 * 1024 * 1024 {
+            continue;
+        }
+        by_size.entry(len).or_default().push(entry.path().to_path_buf());
+    }
+
+    let size_candidates: Vec<(u64, PathBuf)> = by_size
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .flat_map(|(sz, paths)| paths.into_iter().map(move |p| (sz, p)))
+        .collect();
+
+    let head_results: Vec<((u64, Vec<u8>), PathBuf)> = size_candidates
+        .into_par_iter()
+        .filter_map(|(size, p)| {
+            let mut f = File::open(&p).ok()?;
+            let mut head = vec![0u8; 4096.min(size as usize)];
+            f.read_exact(&mut head).ok()?;
+            Some(((size, head), p))
+        })
+        .collect();
+
+    let mut by_head: HashMap<(u64, Vec<u8>), Vec<PathBuf>> = HashMap::new();
+    for (key, p) in head_results {
+        by_head.entry(key).or_default().push(p);
+    }
+
+    let hash_candidates: Vec<(u64, PathBuf)> = by_head
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .flat_map(|((sz, _), paths)| paths.into_iter().map(move |p| (sz, p)))
+        .collect();
+
+    let hashed: Vec<((u64, String), PathBuf)> = hash_candidates
+        .into_par_iter()
+        .filter_map(|(size, p)| {
+            let hash = compute_blake3(&p).ok()?;
+            Some(((size, hash), p))
+        })
+        .collect();
+
+    let mut by_hash: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
+    for (key, p) in hashed {
+        by_hash.entry(key).or_default().push(p);
+    }
+
+    let mut groups: Vec<DuplicateGroup> = by_hash
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .map(|((size_bytes, _), paths)| DuplicateGroup { size_bytes, paths })
+        .collect();
+    groups.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    groups
+}
+
+/// Lists entry names inside a `.zip` file without extracting it.
+pub fn list_zip_entries(zip_path: &Path, limit: usize) -> Vec<String> {
+    let Ok(file) = File::open(zip_path) else {
+        return Vec::new();
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..archive.len().min(limit) {
+        if let Ok(entry) = archive.by_index(i)
+            && let Ok(name) = entry.name()
+        {
+            out.push(name.into_owned());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedItem {
+    pub name: String,
+    pub name_lower: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
+/// Builds a lightweight in-memory name index across `roots` (capped for instant startup/RAM).
+pub fn build_global_index(roots: &[PathBuf], cap: usize) -> Vec<IndexedItem> {
+    let mut out = Vec::with_capacity(8192);
+    for root in roots {
+        for entry in WalkDir::new(root)
+            .min_depth(1)
+            .max_depth(7)
+            .into_iter()
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_dir = entry.file_type().is_dir();
+            let name_lower = name.to_lowercase();
+            out.push(IndexedItem {
+                name,
+                name_lower,
+                path: entry.path().to_path_buf(),
+                is_dir,
+            });
+            if out.len() >= cap {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// Detects the current Git branch by reading `.git/HEAD` in `dir` or its ancestors.
+pub fn detect_git_branch(dir: &Path) -> Option<String> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        let head = d.join(".git").join("HEAD");
+        if head.is_file() {
+            let content = fs::read_to_string(head).ok()?;
+            let trimmed = content.trim();
+            if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+                return Some(branch.to_owned());
+            }
+            let short_sha: String = trimmed.chars().take(7).collect();
+            if !short_sha.is_empty() {
+                return Some(short_sha);
+            }
+            return None;
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Fast fuzzy matcher (substring + subsequence scoring, Everything/fzf-style).
+pub fn fuzzy_score(haystack_lower: &str, query_lower: &str) -> Option<i32> {
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    if let Some(pos) = haystack_lower.find(query_lower) {
+        let bonus = if pos == 0 { 200 } else { 0 };
+        return Some(1000 + bonus - pos as i32 - haystack_lower.len() as i32);
+    }
+    let mut q_chars = query_lower.chars().peekable();
+    let mut score = 0i32;
+    let mut streak = 0i32;
+    for (idx, ch) in haystack_lower.chars().enumerate() {
+        if q_chars.peek() == Some(&ch) {
+            q_chars.next();
+            streak += 1;
+            score += 10 + streak * 5 - (idx as i32 / 4);
+            if q_chars.peek().is_none() {
+                return Some(score);
+            }
+        } else {
+            streak = 0;
+        }
+    }
+    None
+}
+
+/// Computes lowercase hex BLAKE3 checksum of a file (SIMD-accelerated).
+pub fn compute_blake3(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Computes lowercase hex SHA-256 checksum of a file.
+pub fn compute_sha256(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Compresses selected files/folders into a `.zip` archive.
+pub fn compress_to_zip(sources: &[PathBuf], zip_path: &Path) -> io::Result<()> {
+    let file = File::create(zip_path)?;
+    let mut writer = zip::ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    for src in sources {
+        let base_parent = src.parent().unwrap_or(src);
+        if src.is_dir() {
+            for entry in WalkDir::new(src).into_iter().flatten() {
+                let path = entry.path();
+                let rel = path.strip_prefix(base_parent).unwrap_or(path);
+                let name = rel.to_string_lossy().replace('\\', "/");
+                if path.is_dir() {
+                    writer.add_directory(name, options).map_err(io::Error::other)?;
+                } else {
+                    writer.start_file(name, options).map_err(io::Error::other)?;
+                    let mut f = File::open(path)?;
+                    io::copy(&mut f, &mut writer)?;
+                }
+            }
+        } else if src.is_file() {
+            let name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            writer.start_file(name, options).map_err(io::Error::other)?;
+            let mut f = File::open(src)?;
+            io::copy(&mut f, &mut writer)?;
+        }
+    }
+    writer.finish().map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Extracts a `.zip` archive into `target_dir` safely (preventing zip-slip traversal).
+pub fn extract_zip_here(zip_path: &Path, target_dir: &Path) -> io::Result<usize> {
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(io::Error::other)?;
+    let count = archive.len();
+    for i in 0..count {
+        let mut entry = archive.by_index(i).map_err(io::Error::other)?;
+        let Some(rel_path) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = target_dir.join(rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = File::create(&out_path)?;
+            io::copy(&mut entry, &mut out_file)?;
+            let _ = out_file.flush();
+        }
+    }
+    Ok(count)
+}
+
+pub fn format_entry_size(
+    is_dir: bool,
+    item_count: Option<usize>,
+    size_bytes: u64,
+    lang: Lang,
+) -> String {
+    match (is_dir, item_count, lang) {
+        (true, Some(1000), Lang::En) => "999+ items".to_owned(),
+        (true, Some(1000), Lang::Id) => "999+ item".to_owned(),
+        (true, Some(1), Lang::En) => "1 item".to_owned(),
+        (true, Some(n), Lang::En) => format!("{n} items"),
+        (true, Some(n), Lang::Id) => format!("{n} item"),
+        (true, None, _) => "-".to_owned(),
+        (false, _, _) => format_size(size_bytes, lang),
+    }
+}
+
+/// Recomputes preformatted labels on existing entries when the user switches UI language.
+pub fn reformat_entries(entries: &mut [FileEntry], lang: Lang) {
+    for entry in entries {
+        entry.modified_label = format_modified(entry.modified, lang);
+        entry.size_label =
+            format_entry_size(entry.is_dir, entry.item_count, entry.size_bytes, lang);
+    }
+}
+
+/// Sorts entries in-place (using parallel sort on large directories), folders first.
+pub fn sort_entries(entries: &mut [FileEntry], sort: SortState) {
+    let cmp = |a: &FileEntry, b: &FileEntry| {
+        if a.is_dir != b.is_dir {
+            return b.is_dir.cmp(&a.is_dir);
+        }
+        let ord = match sort.column {
+            SortColumn::Name => a.name_lower.cmp(&b.name_lower),
+            SortColumn::Modified => a.modified.cmp(&b.modified),
+            SortColumn::Size => {
+                if a.is_dir && b.is_dir {
+                    a.item_count.cmp(&b.item_count)
+                } else {
+                    a.size_bytes.cmp(&b.size_bytes)
+                }
+            }
+            SortColumn::Kind => a.kind.cmp(&b.kind).then_with(|| a.name_lower.cmp(&b.name_lower)),
+        };
+        let ordered = if sort.ascending { ord } else { ord.reverse() };
+        if ordered == Ordering::Equal {
+            a.name_lower.cmp(&b.name_lower)
+        } else {
+            ordered
+        }
+    };
+    if entries.len() > 256 {
+        entries.par_sort_unstable_by(cmp);
+    } else {
+        entries.sort_by(cmp);
+    }
+}
+
+/// Queries mounted local disks using `sysinfo` with only the `disk` feature enabled.
+pub fn list_disks() -> Vec<DiskInfo> {
+    let Ok(disks) = Disks::new_with_refreshed_list() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for disk in disks.iter() {
+        let mount = disk.mount_point().to_path_buf();
+        let raw_name = disk.name().to_string_lossy().trim().to_owned();
+        let mount_str = mount.to_string_lossy().trim_end_matches('\\').to_owned();
+        let label = if raw_name.is_empty() {
+            if mount_str.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("Drive ({mount_str})")
+            }
+        } else if mount_str.is_empty() {
+            raw_name
+        } else {
+            format!("{raw_name} ({mount_str})")
+        };
+        out.push(DiskInfo {
+            name: label,
+            mount_point: mount,
+            total_bytes: disk.total_space(),
+            available_bytes: disk.available_space(),
+        });
+    }
+    out.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+    out
+}
+
+/// Finds the disk matching `current_path` by longest mount-point prefix.
+pub fn active_disk_for_path<'a>(disks: &'a [DiskInfo], current_path: &Path) -> Option<&'a DiskInfo> {
+    disks
+        .iter()
+        .filter(|d| current_path.starts_with(&d.mount_point))
+        .max_by_key(|d| d.mount_point.as_os_str().len())
+        .or_else(|| disks.first())
+}
+
+/// Resolves Windows OneDrive directory if present in standard environment variables or home.
+pub fn detect_onedrive_dir() -> Option<PathBuf> {
+    for key in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if let Ok(val) = std::env::var(key) {
+            let p = PathBuf::from(val);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let candidate = home.join("OneDrive");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Generates a non-colliding destination path (`name (1).ext`) inside `target_dir`.
+pub fn unique_destination(target_dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = target_dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    for idx in 1..10_000 {
+        let next_name = match ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        let next_path = target_dir.join(next_name);
+        if !next_path.exists() {
+            return next_path;
+        }
+    }
+    candidate
+}
+
+/// Recursively copies a file or directory to `dst`.
+pub fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    if src.is_dir() {
+        fs::create_dir_all(dst)?;
+        for item in fs::read_dir(src)? {
+            let entry = item?;
+            let child_dst = dst.join(entry.file_name());
+            copy_recursive(&entry.path(), &child_dst)?;
+        }
+    } else {
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+/// Moves a file or directory, falling back to copy + remove across volumes.
+pub fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_recursive(src, dst)?;
+            if src.is_dir() {
+                fs::remove_dir_all(src)
+            } else {
+                fs::remove_file(src)
+            }
+        }
+    }
+}
+
+/// Moves files/folders to the OS Recycle Bin / Trash.
+pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
+    trash::delete_all(paths).map_err(|e| format!("Gagal memindahkan ke Recycle Bin: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn formats_size_by_language() {
+        assert_eq!(format_size(512, Lang::Id), "512 B");
+        assert_eq!(format_size(12 * 1024, Lang::Id), "12 KB");
+        assert_eq!(format_size((2.4 * 1024.0 * 1024.0) as u64, Lang::Id), "2,4 MB");
+        assert_eq!(format_size((2.4 * 1024.0 * 1024.0) as u64, Lang::En), "2.4 MB");
+    }
+
+    #[test]
+    fn formats_localized_month_names() {
+        let dt = Local.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap();
+        let st: SystemTime = dt.into();
+        assert_eq!(format_modified(Some(st), Lang::Id), "14 Des 2026");
+        assert_eq!(format_modified(Some(st), Lang::En), "14 Dec 2026");
+
+        let dt_aug = Local.with_ymd_and_hms(2026, 8, 5, 10, 0, 0).unwrap();
+        let st_aug: SystemTime = dt_aug.into();
+        assert_eq!(format_modified(Some(st_aug), Lang::Id), "5 Agu 2026");
+        assert_eq!(format_modified(Some(st_aug), Lang::En), "5 Aug 2026");
+    }
+
+    #[test]
+    fn classifies_common_extensions() {
+        assert_eq!(classify_path(Path::new("Aset"), true), FileKind::Folder);
+        assert_eq!(classify_path(Path::new("laporan.pdf"), false), FileKind::Pdf);
+        assert_eq!(
+            classify_path(Path::new("anggaran.xlsx"), false),
+            FileKind::Spreadsheet
+        );
+        assert_eq!(classify_path(Path::new("catatan.md"), false), FileKind::Text);
+        assert_eq!(classify_path(Path::new("banner.png"), false), FileKind::Image);
+        assert_eq!(
+            classify_path(Path::new("presentasi.pptx"), false),
+            FileKind::Presentation
+        );
+        assert_eq!(classify_path(Path::new("arsip.zip"), false), FileKind::Archive);
+    }
+
+    #[test]
+    fn sorts_folders_before_files() {
+        let mut items = vec![
+            FileEntry {
+                name: "a_file.txt".into(),
+                name_lower: "a_file.txt".into(),
+                path: PathBuf::from("a_file.txt"),
+                is_dir: false,
+                is_hidden: false,
+                size_bytes: 100,
+                item_count: None,
+                modified: None,
+                modified_label: "-".into(),
+                size_label: "100 B".into(),
+                kind: FileKind::Text,
+            },
+            FileEntry {
+                name: "z_folder".into(),
+                name_lower: "z_folder".into(),
+                path: PathBuf::from("z_folder"),
+                is_dir: true,
+                is_hidden: false,
+                size_bytes: 0,
+                item_count: Some(2),
+                modified: None,
+                modified_label: "-".into(),
+                size_label: "2 item".into(),
+                kind: FileKind::Folder,
+            },
+        ];
+        sort_entries(&mut items, SortState::default());
+        assert!(items[0].is_dir);
+        assert_eq!(items[0].name, "z_folder");
+    }
+
+    #[test]
+    fn fuzzy_scores_exact_and_subsequence() {
+        let exact = fuzzy_score("laporan-desember.pdf", "desember").unwrap();
+        let subseq = fuzzy_score("laporan-desember.pdf", "ldp").unwrap();
+        assert!(exact > subseq);
+        assert!(fuzzy_score("laporan-desember.pdf", "xyz").is_none());
+    }
+}

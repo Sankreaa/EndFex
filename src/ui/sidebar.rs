@@ -1,0 +1,330 @@
+use crate::fs_ops::DiskInfo;
+use crate::i18n::Lang;
+use crate::ui::icons::{SidebarIcon, draw_folder_outline, draw_pin_icon, draw_sidebar_icon};
+use crate::ui::theme::{AppTheme, pastel};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, Vec2};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct SidebarItem {
+    pub label: String,
+    pub path: PathBuf,
+    pub icon: SidebarIcon,
+    pub pinned: bool,
+}
+
+pub struct SidebarData {
+    pub primary: Vec<SidebarItem>,
+    pub pinned: Vec<SidebarItem>,
+}
+
+impl SidebarData {
+    pub fn detect(onedrive: Option<PathBuf>, lang: Lang) -> Self {
+        let mut primary = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            primary.push(SidebarItem {
+                label: "Home".to_owned(),
+                path: home,
+                icon: SidebarIcon::Home,
+                pinned: false,
+            });
+        }
+        if let Some(od) = onedrive {
+            primary.push(SidebarItem {
+                label: lang.onedrive_personal().to_owned(),
+                path: od,
+                icon: SidebarIcon::OneDrive,
+                pinned: false,
+            });
+        }
+
+        let mut pinned = Vec::new();
+        let standard = [
+            ("Downloads", dirs::download_dir(), SidebarIcon::Downloads),
+            ("Documents", dirs::document_dir(), SidebarIcon::Documents),
+            ("Pictures", dirs::picture_dir(), SidebarIcon::Pictures),
+            ("Music", dirs::audio_dir(), SidebarIcon::Music),
+            ("Videos", dirs::video_dir(), SidebarIcon::Videos),
+        ];
+        for (label, maybe_dir, icon) in standard {
+            if let Some(path) = maybe_dir
+                && path.is_dir()
+            {
+                pinned.push(SidebarItem {
+                    label: label.to_owned(),
+                    path,
+                    icon,
+                    pinned: true,
+                });
+            }
+        }
+
+        Self { primary, pinned }
+    }
+}
+
+pub enum SidebarAction {
+    Navigate(PathBuf),
+    Unpin(PathBuf),
+    FilterTag(String),
+}
+
+pub fn tag_color(key: &str) -> Color32 {
+    match key {
+        "important" => pastel::PINK.stroke,
+        "work" => pastel::SKY_BLUE.stroke,
+        "review" => pastel::PEACH.stroke,
+        "done" => pastel::TEAL.stroke,
+        _ => pastel::LAVENDER.stroke,
+    }
+}
+
+pub fn show_sidebar(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    lang: Lang,
+    data: &SidebarData,
+    custom_pins: &[PathBuf],
+    disks: &[DiskInfo],
+    active_disk: Option<&DiskInfo>,
+    current_path: &Path,
+) -> Option<SidebarAction> {
+    let mut action = None;
+
+    let total_h = ui.available_height();
+    let storage_footer_h = if active_disk.is_some() { 50.0 } else { 0.0 };
+    let list_h = (total_h - storage_footer_h).max(100.0);
+
+    ui.allocate_ui(Vec2::new(ui.available_width(), list_h), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                for item in &data.primary {
+                    let active = current_path == item.path;
+                    if sidebar_row(ui, theme, &item.label, item.icon, item.pinned, active).clicked() {
+                        action = Some(SidebarAction::Navigate(item.path.clone()));
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                for item in &data.pinned {
+                    let active = current_path == item.path;
+                    if sidebar_row(ui, theme, &item.label, item.icon, item.pinned, active).clicked() {
+                        action = Some(SidebarAction::Navigate(item.path.clone()));
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(lang.this_pc())
+                            .size(11.5)
+                            .strong()
+                            .color(theme.text_muted),
+                    );
+                });
+                ui.add_space(4.0);
+
+                for pin in custom_pins {
+                    let label = pin
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| pin.to_string_lossy().into_owned());
+                    let active = current_path == pin.as_path();
+                    let resp = custom_pin_row(ui, theme, &label, active);
+                    if resp.clicked() {
+                        action = Some(SidebarAction::Navigate(pin.clone()));
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button(lang.unpin_from_sidebar()).clicked() {
+                            action = Some(SidebarAction::Unpin(pin.clone()));
+                            ui.close();
+                        }
+                    });
+                }
+
+                for disk in disks {
+                    let active = current_path == disk.mount_point;
+                    if sidebar_row(ui, theme, &disk.name, SidebarIcon::Drive, false, active).clicked() {
+                        action = Some(SidebarAction::Navigate(disk.mount_point.clone()));
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(lang.tags_section())
+                            .size(11.5)
+                            .strong()
+                            .color(theme.text_muted),
+                    );
+                });
+                ui.add_space(4.0);
+
+                for key in ["important", "work", "review", "done"] {
+                    let row_w = ui.available_width();
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
+                    }
+                    ui.painter().circle_filled(
+                        egui::pos2(rect.left() + 20.0, rect.center().y),
+                        4.5,
+                        tag_color(key),
+                    );
+                    let galley = ui.painter().layout_no_wrap(
+                        lang.tag_label(key).to_owned(),
+                        egui::FontId::proportional(12.5),
+                        theme.text_primary,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(rect.left() + 34.0, rect.center().y - galley.size().y * 0.5),
+                        galley,
+                        theme.text_primary,
+                    );
+                    if resp.clicked() {
+                        action = Some(SidebarAction::FilterTag(key.to_owned()));
+                    }
+                }
+            });
+    });
+
+    // Bottom storage usage bar matching the mockup
+    if let Some(disk) = active_disk {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                let bar_w = (ui.available_width() - 8.0).max(80.0);
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(bar_w, 6.0), Sense::hover());
+                ui.painter().rect_filled(
+                    bar_rect,
+                    CornerRadius::same(3),
+                    theme.border,
+                );
+                let fill_w = (bar_rect.width() * disk.used_ratio()).max(4.0);
+                let fill_rect = egui::Rect::from_min_size(
+                    bar_rect.min,
+                    Vec2::new(fill_w, bar_rect.height()),
+                );
+                ui.painter()
+                    .rect_filled(fill_rect, CornerRadius::same(3), theme.accent);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(disk.usage_summary(lang))
+                        .size(11.5)
+                        .color(theme.text_secondary),
+                );
+            });
+        });
+    }
+
+    action
+}
+
+fn custom_pin_row(ui: &mut egui::Ui, theme: &AppTheme, label: &str, active: bool) -> egui::Response {
+    let row_w = ui.available_width();
+    let row_h = 34.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), theme.bg_selected);
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 20.0, rect.center().y),
+        Vec2::splat(17.0),
+    );
+    draw_folder_outline(ui.painter(), icon_rect, theme.folder_outline);
+    let text_x = rect.left() + 38.0;
+    let max_text_w = (rect.right() - text_x - 10.0).max(20.0);
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        egui::FontId::proportional(13.0),
+        theme.text_primary,
+        max_text_w,
+    );
+    ui.painter().galley(
+        egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme.text_primary,
+    );
+    resp
+}
+
+fn sidebar_row(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    label: &str,
+    icon: SidebarIcon,
+    pinned: bool,
+    active: bool,
+) -> egui::Response {
+    let row_w = ui.available_width();
+    let row_h = 34.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), theme.bg_selected);
+        if theme.selected_stroke != egui::Color32::TRANSPARENT {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, theme.selected_stroke),
+                StrokeKind::Inside,
+            );
+        }
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(8), theme.bg_hover);
+    }
+
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 20.0, rect.center().y),
+        Vec2::splat(17.0),
+    );
+    draw_sidebar_icon(ui.painter(), icon_rect, icon, theme);
+
+    let text_x = rect.left() + 38.0;
+    let max_text_w = if pinned {
+        (rect.right() - text_x - 24.0).max(20.0)
+    } else {
+        (rect.right() - text_x - 10.0).max(20.0)
+    };
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        egui::FontId::proportional(13.0),
+        if active {
+            theme.text_primary
+        } else {
+            theme.text_primary
+        },
+        max_text_w,
+    );
+    let text_pos = egui::pos2(text_x, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, theme.text_primary);
+
+    if pinned {
+        let pin_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 14.0, rect.center().y),
+            Vec2::splat(11.0),
+        );
+        draw_pin_icon(ui.painter(), pin_rect, theme.text_muted);
+    }
+
+    resp
+}

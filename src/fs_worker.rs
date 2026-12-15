@@ -1,0 +1,594 @@
+use crate::fs_ops::{
+    DuplicateGroup, FileEntry, FileKind, IndexedItem, SortState, build_global_index,
+    compress_to_zip, compute_folder_size_recursive, compute_sha256, content_search_directory,
+    copy_recursive, deep_search_directory, extract_zip_here, find_duplicates, list_zip_entries,
+    move_path, move_to_trash, scan_directory, sort_entries, unique_destination,
+};
+use crate::i18n::Lang;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use image::imageops::FilterType;
+use rayon::prelude::*;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+#[derive(Debug)]
+pub enum WorkerCommand {
+    ScanDir {
+        tab_id: u64,
+        request_id: u64,
+        path: PathBuf,
+        sort: SortState,
+        lang: Lang,
+    },
+    DeepSearch {
+        tab_id: u64,
+        request_id: u64,
+        root: PathBuf,
+        query: String,
+        lang: Lang,
+    },
+    ContentSearch {
+        tab_id: u64,
+        request_id: u64,
+        root: PathBuf,
+        needle: String,
+        lang: Lang,
+    },
+    ComputeFolderSizes {
+        tab_id: u64,
+        request_id: u64,
+        dir: PathBuf,
+        folders: Vec<PathBuf>,
+    },
+    LoadPreview {
+        request_id: u64,
+        path: PathBuf,
+        kind: FileKind,
+    },
+    Paste {
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        is_move: bool,
+    },
+    DeleteToTrash {
+        paths: Vec<PathBuf>,
+        refresh_dir: PathBuf,
+    },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        refresh_dir: PathBuf,
+    },
+    BulkRename {
+        pairs: Vec<(PathBuf, PathBuf)>,
+        refresh_dir: PathBuf,
+    },
+    CreateFolder {
+        parent: PathBuf,
+        name: String,
+    },
+    CompressZip {
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+        archive_name: String,
+    },
+    ExtractZip {
+        archive: PathBuf,
+        target_dir: PathBuf,
+    },
+    ComputeSha256 {
+        path: PathBuf,
+    },
+    ExecuteMoves {
+        moves: Vec<(PathBuf, PathBuf)>,
+        refresh_dir: PathBuf,
+    },
+    FindDuplicates {
+        root: PathBuf,
+    },
+    BuildGlobalIndex {
+        roots: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug)]
+pub enum PreviewPayload {
+    Text(String),
+    CsvTable(Vec<Vec<String>>),
+    ZipList(Vec<String>),
+    Image {
+        width: usize,
+        height: usize,
+        orig_width: u32,
+        orig_height: u32,
+        rgba: Vec<u8>,
+    },
+    None,
+}
+
+#[derive(Debug)]
+pub enum WorkerEvent {
+    DirScanned {
+        tab_id: u64,
+        request_id: u64,
+        path: PathBuf,
+        result: Result<Vec<FileEntry>, String>,
+    },
+    DeepSearchDone {
+        tab_id: u64,
+        request_id: u64,
+        root: PathBuf,
+        entries: Vec<FileEntry>,
+    },
+    PreviewLoaded {
+        request_id: u64,
+        path: PathBuf,
+        payload: PreviewPayload,
+    },
+    Sha256Computed {
+        result: Result<String, String>,
+    },
+    FolderSizesComputed {
+        tab_id: u64,
+        request_id: u64,
+        dir: PathBuf,
+        sizes: Vec<(PathBuf, u64)>,
+    },
+    DuplicatesFound {
+        groups: Vec<DuplicateGroup>,
+    },
+    GlobalIndexBuilt {
+        items: Vec<IndexedItem>,
+    },
+    OpCompleted {
+        message: String,
+        error: Option<String>,
+        refresh_dir: PathBuf,
+    },
+}
+
+pub struct FsWorker {
+    fast_tx: Sender<WorkerCommand>,
+    bg_tx: Sender<WorkerCommand>,
+    evt_rx: Receiver<WorkerEvent>,
+    size_gen: Arc<AtomicU64>,
+}
+
+impl FsWorker {
+    /// Spawns a high-priority worker (directory scan, preview, file ops) and a separate
+    /// cancellable background worker (folder sizes, global index, duplicates) so navigation
+    /// is never blocked by heavy background scans.
+    pub fn spawn(ctx: eframe::egui::Context) -> Self {
+        let (fast_tx, fast_rx) = unbounded::<WorkerCommand>();
+        let (bg_tx, bg_rx) = unbounded::<WorkerCommand>();
+        let (evt_tx, evt_rx) = unbounded::<WorkerEvent>();
+        let size_gen = Arc::new(AtomicU64::new(0));
+
+        let fast_evt_tx = evt_tx.clone();
+        let fast_ctx = ctx.clone();
+        thread::Builder::new()
+            .name("fs-fast-worker".to_owned())
+            .spawn(move || {
+                while let Ok(cmd) = fast_rx.recv() {
+                    let event = handle_command(cmd);
+                    let _ = fast_evt_tx.send(event);
+                    fast_ctx.request_repaint();
+                }
+            })
+            .expect("failed to spawn fs-fast-worker thread");
+
+        let bg_gen = Arc::clone(&size_gen);
+        thread::Builder::new()
+            .name("fs-bg-worker".to_owned())
+            .spawn(move || {
+                while let Ok(cmd) = bg_rx.recv() {
+                    if let WorkerCommand::ComputeFolderSizes {
+                        tab_id,
+                        request_id,
+                        dir,
+                        folders,
+                    } = cmd
+                    {
+                        let my_gen = bg_gen.load(Ordering::Relaxed);
+                        for chunk in folders.chunks(8) {
+                            if bg_gen.load(Ordering::Relaxed) != my_gen {
+                                break;
+                            }
+                            let sizes: Vec<(PathBuf, u64)> = chunk
+                                .par_iter()
+                                .map(|f| (f.clone(), compute_folder_size_recursive(f)))
+                                .collect();
+                            if bg_gen.load(Ordering::Relaxed) != my_gen {
+                                break;
+                            }
+                            let _ = evt_tx.send(WorkerEvent::FolderSizesComputed {
+                                tab_id,
+                                request_id,
+                                dir: dir.clone(),
+                                sizes,
+                            });
+                            ctx.request_repaint();
+                        }
+                        continue;
+                    }
+                    let event = handle_command(cmd);
+                    let _ = evt_tx.send(event);
+                    ctx.request_repaint();
+                }
+            })
+            .expect("failed to spawn fs-bg-worker thread");
+
+        Self {
+            fast_tx,
+            bg_tx,
+            evt_rx,
+            size_gen,
+        }
+    }
+
+    pub fn send(&self, cmd: WorkerCommand) {
+        match &cmd {
+            WorkerCommand::ScanDir { .. } => {
+                self.size_gen.fetch_add(1, Ordering::Relaxed);
+                let _ = self.fast_tx.send(cmd);
+            }
+            WorkerCommand::ComputeFolderSizes { .. } => {
+                self.size_gen.fetch_add(1, Ordering::Relaxed);
+                let _ = self.bg_tx.send(cmd);
+            }
+            WorkerCommand::BuildGlobalIndex { .. }
+            | WorkerCommand::FindDuplicates { .. }
+            | WorkerCommand::DeepSearch { .. }
+            | WorkerCommand::ContentSearch { .. } => {
+                let _ = self.bg_tx.send(cmd);
+            }
+            _ => {
+                let _ = self.fast_tx.send(cmd);
+            }
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<WorkerEvent> {
+        self.evt_rx.try_recv().ok()
+    }
+}
+
+fn handle_command(cmd: WorkerCommand) -> WorkerEvent {
+    match cmd {
+        WorkerCommand::ScanDir {
+            tab_id,
+            request_id,
+            path,
+            sort,
+            lang,
+        } => {
+            let result = match scan_directory(&path, lang) {
+                Ok(mut entries) => {
+                    sort_entries(&mut entries, sort);
+                    Ok(entries)
+                }
+                Err(e) => Err(match lang {
+                    Lang::En => format!("Unable to open folder: {e}"),
+                    Lang::Id => format!("Tidak dapat membuka folder: {e}"),
+                }),
+            };
+            WorkerEvent::DirScanned {
+                tab_id,
+                request_id,
+                path,
+                result,
+            }
+        }
+        WorkerCommand::DeepSearch {
+            tab_id,
+            request_id,
+            root,
+            query,
+            lang,
+        } => {
+            let entries = deep_search_directory(&root, &query, lang, 500);
+            WorkerEvent::DeepSearchDone {
+                tab_id,
+                request_id,
+                root,
+                entries,
+            }
+        }
+        WorkerCommand::ContentSearch {
+            tab_id,
+            request_id,
+            root,
+            needle,
+            lang,
+        } => {
+            let entries = content_search_directory(&root, &needle, lang, 250);
+            WorkerEvent::DeepSearchDone {
+                tab_id,
+                request_id,
+                root,
+                entries,
+            }
+        }
+        WorkerCommand::ComputeFolderSizes {
+            tab_id,
+            request_id,
+            dir,
+            folders,
+        } => {
+            let sizes = folders
+                .into_par_iter()
+                .map(|f| {
+                    let sz = compute_folder_size_recursive(&f);
+                    (f, sz)
+                })
+                .collect();
+            WorkerEvent::FolderSizesComputed {
+                tab_id,
+                request_id,
+                dir,
+                sizes,
+            }
+        }
+        WorkerCommand::LoadPreview {
+            request_id,
+            path,
+            kind,
+        } => {
+            let payload = load_preview_payload(&path, kind);
+            WorkerEvent::PreviewLoaded {
+                request_id,
+                path,
+                payload,
+            }
+        }
+        WorkerCommand::Paste {
+            sources,
+            target_dir,
+            is_move,
+        } => {
+            let mut count = 0usize;
+            for src in &sources {
+                let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_move && src.parent() == Some(target_dir.as_path()) {
+                    continue;
+                }
+                let dst = unique_destination(&target_dir, file_name);
+                let res = if is_move {
+                    move_path(src, &dst)
+                } else {
+                    copy_recursive(src, &dst)
+                };
+                if let Err(e) = res {
+                    return WorkerEvent::OpCompleted {
+                        message: String::new(),
+                        error: Some(format!("Gagal memproses '{file_name}': {e}")),
+                        refresh_dir: target_dir,
+                    };
+                }
+                count += 1;
+            }
+            let verb = if is_move { "dipindahkan" } else { "disalin" };
+            WorkerEvent::OpCompleted {
+                message: format!("{count} item {verb}"),
+                error: None,
+                refresh_dir: target_dir,
+            }
+        }
+        WorkerCommand::DeleteToTrash { paths, refresh_dir } => {
+            let total = paths.len();
+            match move_to_trash(&paths) {
+                Ok(()) => WorkerEvent::OpCompleted {
+                    message: format!("{total} item dipindahkan ke Recycle Bin"),
+                    error: None,
+                    refresh_dir,
+                },
+                Err(err) => WorkerEvent::OpCompleted {
+                    message: String::new(),
+                    error: Some(err),
+                    refresh_dir,
+                },
+            }
+        }
+        WorkerCommand::Rename {
+            from,
+            to,
+            refresh_dir,
+        } => match fs::rename(&from, &to) {
+            Ok(()) => WorkerEvent::OpCompleted {
+                message: "Nama berhasil diubah".to_owned(),
+                error: None,
+                refresh_dir,
+            },
+            Err(e) => WorkerEvent::OpCompleted {
+                message: String::new(),
+                error: Some(format!("Gagal mengubah nama: {e}")),
+                refresh_dir,
+            },
+        },
+        WorkerCommand::BulkRename { pairs, refresh_dir } => {
+            let mut count = 0usize;
+            for (from, to) in pairs {
+                if from != to && fs::rename(&from, &to).is_ok() {
+                    count += 1;
+                }
+            }
+            WorkerEvent::OpCompleted {
+                message: format!("{count} item renamed"),
+                error: None,
+                refresh_dir,
+            }
+        }
+        WorkerCommand::CreateFolder { parent, name } => {
+            let target = unique_destination(&parent, &name);
+            match fs::create_dir(&target) {
+                Ok(()) => WorkerEvent::OpCompleted {
+                    message: format!("Folder '{}' dibuat", target.file_name().unwrap_or_default().to_string_lossy()),
+                    error: None,
+                    refresh_dir: parent,
+                },
+                Err(e) => WorkerEvent::OpCompleted {
+                    message: String::new(),
+                    error: Some(format!("Gagal membuat folder: {e}")),
+                    refresh_dir: parent,
+                },
+            }
+        }
+        WorkerCommand::CompressZip {
+            sources,
+            target_dir,
+            archive_name,
+        } => {
+            let zip_path = unique_destination(&target_dir, &archive_name);
+            match compress_to_zip(&sources, &zip_path) {
+                Ok(()) => WorkerEvent::OpCompleted {
+                    message: format!(
+                        "ZIP: {}",
+                        zip_path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    error: None,
+                    refresh_dir: target_dir,
+                },
+                Err(e) => WorkerEvent::OpCompleted {
+                    message: String::new(),
+                    error: Some(format!("ZIP error: {e}")),
+                    refresh_dir: target_dir,
+                },
+            }
+        }
+        WorkerCommand::ExtractZip {
+            archive,
+            target_dir,
+        } => {
+            let stem = archive
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("extracted");
+            let dest = unique_destination(&target_dir, stem);
+            let _ = fs::create_dir_all(&dest);
+            match extract_zip_here(&archive, &dest) {
+                Ok(n) => WorkerEvent::OpCompleted {
+                    message: format!("Extracted {n} items"),
+                    error: None,
+                    refresh_dir: target_dir,
+                },
+                Err(e) => WorkerEvent::OpCompleted {
+                    message: String::new(),
+                    error: Some(format!("Extract error: {e}")),
+                    refresh_dir: target_dir,
+                },
+            }
+        }
+        WorkerCommand::ComputeSha256 { path } => WorkerEvent::Sha256Computed {
+            result: compute_sha256(&path).map_err(|e| format!("SHA-256 error: {e}")),
+        },
+        WorkerCommand::ExecuteMoves { moves, refresh_dir } => {
+            let mut count = 0usize;
+            for (from, to) in moves {
+                if let Some(parent) = to.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if move_path(&from, &to).is_ok() {
+                    count += 1;
+                }
+            }
+            WorkerEvent::OpCompleted {
+                message: format!("{count} items moved"),
+                error: None,
+                refresh_dir,
+            }
+        }
+        WorkerCommand::FindDuplicates { root } => WorkerEvent::DuplicatesFound {
+            groups: find_duplicates(&root),
+        },
+        WorkerCommand::BuildGlobalIndex { roots } => WorkerEvent::GlobalIndexBuilt {
+            items: build_global_index(&roots, 120_000),
+        },
+    }
+}
+
+fn load_preview_payload(path: &PathBuf, kind: FileKind) -> PreviewPayload {
+    if kind == FileKind::Archive
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        let items = list_zip_entries(path, 60);
+        if !items.is_empty() {
+            return PreviewPayload::ZipList(items);
+        }
+    }
+
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+        && let Ok(mut file) = File::open(path)
+    {
+        let mut buf = vec![0u8; 8192];
+        if let Ok(n) = file.read(&mut buf) {
+            buf.truncate(n);
+            let text = String::from_utf8_lossy(&buf);
+            let rows: Vec<Vec<String>> = text
+                .lines()
+                .take(25)
+                .map(|line| {
+                    line.split(',')
+                        .take(6)
+                        .map(|c| c.trim().trim_matches('"').to_owned())
+                        .collect()
+                })
+                .collect();
+            if !rows.is_empty() {
+                return PreviewPayload::CsvTable(rows);
+            }
+        }
+    }
+
+    if kind.is_text_previewable() {
+        let Ok(mut file) = File::open(path) else {
+            return PreviewPayload::None;
+        };
+        let mut buf = [0u8; 8192];
+        let Ok(n) = file.read(&mut buf) else {
+            return PreviewPayload::None;
+        };
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        return PreviewPayload::Text(text);
+    }
+
+    if kind.is_image_previewable() {
+        if let Ok(meta) = fs::metadata(path)
+            && meta.len() > 25 * 1024 * 1024
+        {
+            return PreviewPayload::None;
+        }
+        let Ok(img) = image::open(path) else {
+            return PreviewPayload::None;
+        };
+        let orig_width = img.width();
+        let orig_height = img.height();
+        let thumb = if orig_width > 360 || orig_height > 360 {
+            img.resize(360, 360, FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgba_img = thumb.to_rgba8();
+        let (w, h) = rgba_img.dimensions();
+        return PreviewPayload::Image {
+            width: w as usize,
+            height: h as usize,
+            orig_width,
+            orig_height,
+            rgba: rgba_img.into_raw(),
+        };
+    }
+
+    PreviewPayload::None
+}
