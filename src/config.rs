@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub view_mode: ViewMode,
     pub custom_pins: Vec<PathBuf>,
     pub file_tags: BTreeMap<PathBuf, String>,
+    pub saved_tabs: Vec<PathBuf>,
+    pub saved_active_tab: usize,
 }
 
 impl Default for AppConfig {
@@ -44,6 +46,8 @@ impl Default for AppConfig {
             view_mode: ViewMode::List,
             custom_pins: Vec::new(),
             file_tags: BTreeMap::new(),
+            saved_tabs: Vec::new(),
+            saved_active_tab: 0,
         }
     }
 }

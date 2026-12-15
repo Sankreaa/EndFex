@@ -4,7 +4,7 @@ use crate::i18n::Lang;
 use crate::ui::icons::draw_file_kind_icon;
 use crate::ui::sidebar::tag_color;
 use crate::ui::theme::AppTheme;
-use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Sense, Vec2, pos2};
+use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Sense, Stroke, StrokeKind, Vec2, pos2};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -30,6 +30,10 @@ pub enum FileViewAction {
     ContextProperties(PathBuf),
     ContextSetTag(Vec<PathBuf>, Option<String>),
     QuickLook(usize),
+    DropInto {
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+    },
     Refresh,
 }
 
@@ -50,6 +54,7 @@ pub fn show_file_view(
     loading: bool,
     error: Option<&str>,
     has_clipboard: bool,
+    internal_drag: &mut Option<Vec<PathBuf>>,
 ) -> Option<FileViewAction> {
     let mut action = None;
     let avail_w = ui.available_width();
@@ -131,6 +136,7 @@ pub fn show_file_view(
                 custom_pins,
                 file_tags,
                 has_clipboard,
+                internal_drag,
                 avail_w,
                 &mut action,
             );
@@ -145,6 +151,7 @@ pub fn show_file_view(
                 selected_indices,
                 custom_pins,
                 has_clipboard,
+                internal_drag,
                 avail_w,
                 &mut action,
             );
@@ -168,6 +175,7 @@ fn show_list_rows(
     custom_pins: &[PathBuf],
     file_tags: &BTreeMap<PathBuf, String>,
     has_clipboard: bool,
+    internal_drag: &mut Option<Vec<PathBuf>>,
     avail_w: f32,
     action: &mut Option<FileViewAction>,
 ) {
@@ -196,7 +204,7 @@ fn show_list_rows(
 
                 let (rect, resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), row_height),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
 
                 if is_selected {
@@ -337,12 +345,14 @@ fn show_list_rows(
                 handle_item_interaction(
                     ui,
                     &resp,
+                    rect,
                     entry_idx,
                     entry,
                     entries,
                     selected_indices,
                     custom_pins,
                     has_clipboard,
+                    internal_drag,
                     lang,
                     theme,
                     action,
@@ -361,6 +371,7 @@ fn show_grid_rows(
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
     has_clipboard: bool,
+    internal_drag: &mut Option<Vec<PathBuf>>,
     avail_w: f32,
     action: &mut Option<FileViewAction>,
 ) {
@@ -383,7 +394,7 @@ fn show_grid_rows(
                         let is_selected = selected_indices.contains(&entry_idx);
                         let (rect, resp) = ui.allocate_exact_size(
                             Vec2::new(cell_w, cell_h),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         );
                         if is_selected {
                             ui.painter()
@@ -418,12 +429,14 @@ fn show_grid_rows(
                         handle_item_interaction(
                             ui,
                             &resp,
+                            rect,
                             entry_idx,
                             entry,
                             entries,
                             selected_indices,
                             custom_pins,
                             has_clipboard,
+                            internal_drag,
                             lang,
                             theme,
                             action,
@@ -438,16 +451,52 @@ fn show_grid_rows(
 fn handle_item_interaction(
     ui: &egui::Ui,
     resp: &egui::Response,
+    rect: egui::Rect,
     entry_idx: usize,
     entry: &FileEntry,
     entries: &[FileEntry],
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
     has_clipboard: bool,
+    internal_drag: &mut Option<Vec<PathBuf>>,
     lang: Lang,
     theme: &AppTheme,
     action: &mut Option<FileViewAction>,
 ) {
+    let targets: Vec<PathBuf> = if selected_indices.contains(&entry_idx) && selected_indices.len() > 1
+    {
+        selected_indices
+            .iter()
+            .filter_map(|&i| entries.get(i).map(|e| e.path.clone()))
+            .collect()
+    } else {
+        vec![entry.path.clone()]
+    };
+
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        *internal_drag = Some(targets.clone());
+    }
+
+    if let Some(drag_sources) = internal_drag.as_ref()
+        && entry.is_dir
+        && !drag_sources.contains(&entry.path)
+        && ui.rect_contains_pointer(rect)
+    {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.5, theme.accent),
+            StrokeKind::Inside,
+        );
+        if ui.input(|i| i.pointer.any_released()) {
+            *action = Some(FileViewAction::DropInto {
+                sources: drag_sources.clone(),
+                target_dir: entry.path.clone(),
+            });
+            *internal_drag = None;
+        }
+    }
+
     if resp.clicked() {
         let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
         if shift {
@@ -464,16 +513,6 @@ fn handle_item_interaction(
     if resp.middle_clicked() && entry.is_dir {
         *action = Some(FileViewAction::OpenInNewTab(entry.path.clone()));
     }
-
-    let targets: Vec<PathBuf> = if selected_indices.contains(&entry_idx) && selected_indices.len() > 1
-    {
-        selected_indices
-            .iter()
-            .filter_map(|&i| entries.get(i).map(|e| e.path.clone()))
-            .collect()
-    } else {
-        vec![entry.path.clone()]
-    };
 
     let is_zip = !entry.is_dir
         && entry

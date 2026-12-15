@@ -67,6 +67,10 @@ pub enum SidebarAction {
     Navigate(PathBuf),
     Unpin(PathBuf),
     FilterTag(String),
+    DropInto {
+        sources: Vec<PathBuf>,
+        target_dir: PathBuf,
+    },
 }
 
 pub fn tag_color(key: &str) -> Color32 {
@@ -79,6 +83,7 @@ pub fn tag_color(key: &str) -> Color32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_sidebar(
     ui: &mut egui::Ui,
     theme: &AppTheme,
@@ -88,6 +93,7 @@ pub fn show_sidebar(
     disks: &[DiskInfo],
     active_disk: Option<&DiskInfo>,
     current_path: &Path,
+    internal_drag: &mut Option<Vec<PathBuf>>,
 ) -> Option<SidebarAction> {
     let mut action = None;
 
@@ -103,7 +109,10 @@ pub fn show_sidebar(
                 ui.add_space(4.0);
                 for item in &data.primary {
                     let active = current_path == item.path;
-                    if sidebar_row(ui, theme, &item.label, item.icon, item.pinned, active).clicked() {
+                    let resp = sidebar_row(ui, theme, &item.label, item.icon, item.pinned, active);
+                    if let Some(drop) = check_sidebar_drop(ui, theme, &resp, &item.path, internal_drag) {
+                        action = Some(drop);
+                    } else if resp.clicked() {
                         action = Some(SidebarAction::Navigate(item.path.clone()));
                     }
                 }
@@ -114,7 +123,10 @@ pub fn show_sidebar(
 
                 for item in &data.pinned {
                     let active = current_path == item.path;
-                    if sidebar_row(ui, theme, &item.label, item.icon, item.pinned, active).clicked() {
+                    let resp = sidebar_row(ui, theme, &item.label, item.icon, item.pinned, active);
+                    if let Some(drop) = check_sidebar_drop(ui, theme, &resp, &item.path, internal_drag) {
+                        action = Some(drop);
+                    } else if resp.clicked() {
                         action = Some(SidebarAction::Navigate(item.path.clone()));
                     }
                 }
@@ -139,7 +151,9 @@ pub fn show_sidebar(
                         .unwrap_or_else(|| pin.to_string_lossy().into_owned());
                     let active = current_path == pin.as_path();
                     let resp = custom_pin_row(ui, theme, &label, active);
-                    if resp.clicked() {
+                    if let Some(drop) = check_sidebar_drop(ui, theme, &resp, pin, internal_drag) {
+                        action = Some(drop);
+                    } else if resp.clicked() {
                         action = Some(SidebarAction::Navigate(pin.clone()));
                     }
                     resp.context_menu(|ui| {
@@ -152,7 +166,10 @@ pub fn show_sidebar(
 
                 for disk in disks {
                     let active = current_path == disk.mount_point;
-                    if sidebar_row(ui, theme, &disk.name, SidebarIcon::Drive, false, active).clicked() {
+                    let resp = sidebar_row(ui, theme, &disk.name, SidebarIcon::Drive, false, active);
+                    if let Some(drop) = check_sidebar_drop(ui, theme, &resp, &disk.mount_point, internal_drag) {
+                        action = Some(drop);
+                    } else if resp.clicked() {
                         action = Some(SidebarAction::Navigate(disk.mount_point.clone()));
                     }
                 }
@@ -231,6 +248,34 @@ pub fn show_sidebar(
     }
 
     action
+}
+
+fn check_sidebar_drop(
+    ui: &egui::Ui,
+    theme: &AppTheme,
+    resp: &egui::Response,
+    target_dir: &Path,
+    internal_drag: &mut Option<Vec<PathBuf>>,
+) -> Option<SidebarAction> {
+    let sources = internal_drag.as_ref()?;
+    if !ui.rect_contains_pointer(resp.rect) {
+        return None;
+    }
+    ui.painter().rect_stroke(
+        resp.rect,
+        CornerRadius::same(8),
+        Stroke::new(1.5, theme.accent),
+        StrokeKind::Inside,
+    );
+    if ui.input(|i| i.pointer.any_released()) {
+        let out = SidebarAction::DropInto {
+            sources: sources.clone(),
+            target_dir: target_dir.to_path_buf(),
+        };
+        *internal_drag = None;
+        return Some(out);
+    }
+    None
 }
 
 fn custom_pin_row(ui: &mut egui::Ui, theme: &AppTheme, label: &str, active: bool) -> egui::Response {
