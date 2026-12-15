@@ -8,6 +8,34 @@ pub enum ThemeMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemePreset {
+    Dark,
+    Light,
+    Nord,
+    Dracula,
+    Catppuccin,
+}
+
+impl ThemePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Nord => "Nord",
+            Self::Dracula => "Dracula",
+            Self::Catppuccin => "Catppuccin",
+        }
+    }
+
+    pub fn mode(self) -> ThemeMode {
+        match self {
+            Self::Light => ThemeMode::Light,
+            _ => ThemeMode::Dark,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccentColor {
     Blue,
     Teal,
@@ -130,10 +158,11 @@ pub struct AppTheme {
 }
 
 impl AppTheme {
-    pub fn from_mode(mode: ThemeMode, accent_choice: AccentColor) -> Self {
+    pub fn from_preset(preset: ThemePreset, accent_choice: AccentColor) -> Self {
+        let mode = preset.mode();
         let (accent, folder_outline) = accent_choice.colors(mode);
-        match mode {
-            ThemeMode::Light => Self {
+        match preset {
+            ThemePreset::Light => Self {
                 mode,
                 bg_app: Color32::from_rgb(0xff, 0xff, 0xff),
                 bg_tab_strip: Color32::from_rgb(0xf0, 0xf2, 0xf6),
@@ -151,7 +180,7 @@ impl AppTheme {
                 folder_outline,
                 danger: Color32::from_rgb(0xdc, 0x26, 0x26),
             },
-            ThemeMode::Dark => Self {
+            ThemePreset::Dark => Self {
                 mode,
                 bg_app: Color32::from_rgb(0x1e, 0x1e, 0x1e),
                 bg_tab_strip: Color32::from_rgb(0x14, 0x14, 0x14),
@@ -168,6 +197,60 @@ impl AppTheme {
                 accent,
                 folder_outline,
                 danger: Color32::from_rgb(0xf8, 0x71, 0x71),
+            },
+            ThemePreset::Nord => Self {
+                mode,
+                bg_app: Color32::from_rgb(0x2e, 0x34, 0x40),
+                bg_tab_strip: Color32::from_rgb(0x24, 0x29, 0x33),
+                bg_sidebar: Color32::from_rgb(0x29, 0x2f, 0x3a),
+                bg_surface: Color32::from_rgb(0x3b, 0x42, 0x52),
+                bg_preview_card: Color32::from_rgb(0x35, 0x3b, 0x49),
+                bg_hover: Color32::from_rgb(0x43, 0x4c, 0x5e),
+                bg_selected: Color32::from_rgb(0x4c, 0x56, 0x6a),
+                selected_stroke: Color32::from_rgb(0x88, 0xc0, 0xd0),
+                border: Color32::from_rgb(0x3b, 0x42, 0x52),
+                text_primary: Color32::from_rgb(0xec, 0xef, 0xf4),
+                text_secondary: Color32::from_rgb(0xd8, 0xde, 0xe9),
+                text_muted: Color32::from_rgb(0x94, 0xa0, 0xb8),
+                accent: Color32::from_rgb(0x88, 0xc0, 0xd0),
+                folder_outline,
+                danger: Color32::from_rgb(0xbf, 0x61, 0x6a),
+            },
+            ThemePreset::Dracula => Self {
+                mode,
+                bg_app: Color32::from_rgb(0x28, 0x2a, 0x36),
+                bg_tab_strip: Color32::from_rgb(0x1e, 0x1f, 0x29),
+                bg_sidebar: Color32::from_rgb(0x21, 0x22, 0x2c),
+                bg_surface: Color32::from_rgb(0x34, 0x37, 0x46),
+                bg_preview_card: Color32::from_rgb(0x30, 0x32, 0x40),
+                bg_hover: Color32::from_rgb(0x3c, 0x3f, 0x51),
+                bg_selected: Color32::from_rgb(0x44, 0x47, 0x5a),
+                selected_stroke: Color32::from_rgb(0xbd, 0x93, 0xf9),
+                border: Color32::from_rgb(0x38, 0x3a, 0x4a),
+                text_primary: Color32::from_rgb(0xf8, 0xf8, 0xf2),
+                text_secondary: Color32::from_rgb(0xc6, 0xcb, 0xde),
+                text_muted: Color32::from_rgb(0x7c, 0x86, 0xa8),
+                accent: Color32::from_rgb(0xbd, 0x93, 0xf9),
+                folder_outline,
+                danger: Color32::from_rgb(0xff, 0x55, 0x55),
+            },
+            ThemePreset::Catppuccin => Self {
+                mode,
+                bg_app: Color32::from_rgb(0x1e, 0x1e, 0x2e),
+                bg_tab_strip: Color32::from_rgb(0x11, 0x11, 0x1b),
+                bg_sidebar: Color32::from_rgb(0x18, 0x18, 0x25),
+                bg_surface: Color32::from_rgb(0x31, 0x32, 0x44),
+                bg_preview_card: Color32::from_rgb(0x28, 0x28, 0x3b),
+                bg_hover: Color32::from_rgb(0x38, 0x3a, 0x50),
+                bg_selected: Color32::from_rgb(0x45, 0x47, 0x5a),
+                selected_stroke: Color32::from_rgb(0x89, 0xb4, 0xfa),
+                border: Color32::from_rgb(0x31, 0x32, 0x44),
+                text_primary: Color32::from_rgb(0xcd, 0xd6, 0xf4),
+                text_secondary: Color32::from_rgb(0xa6, 0xad, 0xc8),
+                text_muted: Color32::from_rgb(0x7f, 0x84, 0x9c),
+                accent: Color32::from_rgb(0x89, 0xb4, 0xfa),
+                folder_outline,
+                danger: Color32::from_rgb(0xf3, 0x8b, 0xa8),
             },
         }
     }

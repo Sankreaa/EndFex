@@ -70,6 +70,9 @@ pub enum SidebarAction {
     TogglePinGroup(String),
     SetPinGroup(PathBuf, Option<String>),
     PromptNewPinGroup(PathBuf),
+    PromptRenamePinGroup(String),
+    UngroupPinGroup(String),
+    MovePin(PathBuf, isize),
     FilterTag(String),
     ToggleAutoSortDownloads,
     SortDownloadsNow,
@@ -202,9 +205,23 @@ pub fn show_sidebar(
                             if is_named {
                                 let g_chev = if grp_collapsed { "▸" } else { "▾" };
                                 let g_lbl = format!("  {g_chev} {grp_name} ({})", pins.len());
-                                if sidebar_section_header(ui, theme, &g_lbl).clicked() {
+                                let g_resp = sidebar_section_header(ui, theme, &g_lbl);
+                                if g_resp.clicked() {
                                     action = Some(SidebarAction::TogglePinGroup(grp_name.clone()));
                                 }
+                                g_resp.context_menu(|ui| {
+                                    if ui.button("Rename Group...").clicked() {
+                                        action = Some(SidebarAction::PromptRenamePinGroup(
+                                            grp_name.clone(),
+                                        ));
+                                        ui.close();
+                                    }
+                                    if ui.button("Ungroup All").clicked() {
+                                        action =
+                                            Some(SidebarAction::UngroupPinGroup(grp_name.clone()));
+                                        ui.close();
+                                    }
+                                });
                             }
                             if !grp_collapsed {
                                 for pin in pins {
@@ -248,6 +265,15 @@ pub fn show_sidebar(
                                                 ui.close();
                                             }
                                         });
+                                        if ui.button("Move Up").clicked() {
+                                            action = Some(SidebarAction::MovePin(pin.clone(), -1));
+                                            ui.close();
+                                        }
+                                        if ui.button("Move Down").clicked() {
+                                            action = Some(SidebarAction::MovePin(pin.clone(), 1));
+                                            ui.close();
+                                        }
+                                        ui.separator();
                                         if ui.button(lang.unpin_from_sidebar()).clicked() {
                                             action = Some(SidebarAction::Unpin(pin.clone()));
                                             ui.close();

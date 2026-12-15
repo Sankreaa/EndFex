@@ -84,6 +84,7 @@ pub fn show_file_view(
     thumb_requested: &HashSet<PathBuf>,
     needed_thumbs: &mut Vec<PathBuf>,
     git_statuses: &HashMap<PathBuf, char>,
+    grid_cols: &mut usize,
 ) -> Option<FileViewAction> {
     let mut action = None;
     let avail_w = ui.available_width();
@@ -100,15 +101,15 @@ pub fn show_file_view(
             if header_cell(ui, theme, lang.col_name(), col_name_w, SortColumn::Name, sort) {
                 action = Some(FileViewAction::ChangeSort(SortColumn::Name));
             }
-            col_divider(ui, theme, &mut col_widths[0], -1.0, 75.0..=220.0);
+            col_divider(ui, theme, &mut col_widths[0], -1.0, 75.0..=260.0);
             if header_cell(ui, theme, lang.col_modified(), col_mod_w, SortColumn::Modified, sort) {
                 action = Some(FileViewAction::ChangeSort(SortColumn::Modified));
             }
-            col_divider(ui, theme, &mut col_widths[1], -1.0, 65.0..=200.0);
+            col_pair_divider(ui, theme, col_widths, 0, 1, 75.0..=260.0, 65.0..=220.0);
             if header_cell(ui, theme, lang.col_size(), col_size_w, SortColumn::Size, sort) {
                 action = Some(FileViewAction::ChangeSort(SortColumn::Size));
             }
-            col_divider(ui, theme, &mut col_widths[2], -1.0, 65.0..=180.0);
+            col_pair_divider(ui, theme, col_widths, 1, 2, 65.0..=220.0, 65.0..=200.0);
             if header_cell(ui, theme, lang.col_kind(), col_kind_w, SortColumn::Kind, sort) {
                 action = Some(FileViewAction::ChangeSort(SortColumn::Kind));
             }
@@ -232,6 +233,7 @@ pub fn show_file_view(
                 &mut any_item_hovered,
                 &mut item_rects,
                 track_rects,
+                grid_cols,
                 &mut action,
             );
         }
@@ -712,11 +714,13 @@ fn show_grid_rows(
     any_item_hovered: &mut bool,
     item_rects: &mut Vec<(usize, egui::Rect)>,
     track_rects: bool,
+    grid_cols: &mut usize,
     action: &mut Option<FileViewAction>,
 ) {
     let cell_w = 114.0;
     let cell_h = 108.0;
     let cols = ((avail_w / (cell_w + 8.0)).floor() as usize).max(2);
+    *grid_cols = cols;
     let num_rows = visible_indices.len().div_ceil(cols);
 
     egui::ScrollArea::vertical()
@@ -848,23 +852,34 @@ fn show_grid_rows(
 
 fn show_empty_space_context_menu(
     resp: &egui::Response,
-    _theme: &AppTheme,
+    theme: &AppTheme,
     lang: Lang,
     has_clipboard: bool,
     new_templates: &[NewTemplate],
     action: &mut Option<FileViewAction>,
 ) {
     resp.context_menu(|ui| {
-        ui.set_min_width(190.0);
+        ui.set_min_width(240.0);
+        if ctx_menu_row(
+            ui,
+            theme,
+            CtxIcon::NewFolder,
+            lang.new_folder_ctx(),
+            Some("Ctrl+Shift+N"),
+            true,
+            false,
+            false,
+        )
+        .clicked()
+        {
+            *action = Some(FileViewAction::ContextNewFolder);
+            ui.close();
+        }
         let new_lbl = match lang {
-            Lang::En => "New",
-            Lang::Id => "Baru",
+            Lang::En => "  +   New File / Shortcut",
+            Lang::Id => "  +   File / Pintasan Baru",
         };
         ui.menu_button(new_lbl, |ui| {
-            if ui.button(lang.new_folder_ctx()).clicked() {
-                *action = Some(FileViewAction::ContextNewFolder);
-                ui.close();
-            }
             if ui.button(lang.new_shortcut_menu()).clicked() {
                 *action = Some(FileViewAction::ContextNewShortcut);
                 ui.close();
@@ -889,16 +904,47 @@ fn show_empty_space_context_menu(
         });
 
         ui.separator();
-        if ui
-            .add_enabled(has_clipboard, egui::Button::new(lang.paste_ctx()))
-            .clicked()
-        {
+        let paste_clicked = ui
+            .add_enabled_ui(has_clipboard, |ui| {
+                ctx_menu_row(
+                    ui,
+                    theme,
+                    CtxIcon::Paste,
+                    lang.paste_ctx(),
+                    Some("Ctrl+V"),
+                    false,
+                    false,
+                    false,
+                )
+            })
+            .inner
+            .clicked();
+        if paste_clicked && has_clipboard {
             *action = Some(FileViewAction::ContextPaste);
             ui.close();
         }
+        let refresh_lbl = match lang {
+            Lang::En => "Refresh",
+            Lang::Id => "Muat Ulang",
+        };
+        if ctx_menu_row(
+            ui,
+            theme,
+            CtxIcon::Open,
+            refresh_lbl,
+            Some("F5"),
+            false,
+            false,
+            false,
+        )
+        .clicked()
+        {
+            *action = Some(FileViewAction::Refresh);
+            ui.close();
+        }
         let sort_lbl = match lang {
-            Lang::En => "Sort by",
-            Lang::Id => "Urutkan",
+            Lang::En => "  ↕   Sort by",
+            Lang::Id => "  ↕   Urutkan",
         };
         ui.menu_button(sort_lbl, |ui| {
             for (col, label) in [
@@ -913,20 +959,34 @@ fn show_empty_space_context_menu(
                 }
             }
         });
-        let refresh_lbl = match lang {
-            Lang::En => "Refresh (F5)",
-            Lang::Id => "Muat Ulang (F5)",
-        };
-        if ui.button(refresh_lbl).clicked() {
-            *action = Some(FileViewAction::Refresh);
-            ui.close();
-        }
         ui.separator();
-        if ui.button(lang.open_in_terminal()).clicked() {
+        if ctx_menu_row(
+            ui,
+            theme,
+            CtxIcon::Terminal,
+            lang.open_in_terminal(),
+            None,
+            false,
+            false,
+            false,
+        )
+        .clicked()
+        {
             *action = Some(FileViewAction::ContextOpenCurrentTerminal);
             ui.close();
         }
-        if ui.button(lang.properties_label()).clicked() {
+        if ctx_menu_row(
+            ui,
+            theme,
+            CtxIcon::Info,
+            lang.properties_label(),
+            Some("Alt+Enter"),
+            false,
+            false,
+            false,
+        )
+        .clicked()
+        {
             *action = Some(FileViewAction::ContextCurrentProperties);
             ui.close();
         }
@@ -1585,13 +1645,7 @@ fn draw_ctx_icon(painter: &egui::Painter, rect: egui::Rect, icon: CtxIcon, color
     }
 }
 
-fn col_divider(
-    ui: &mut egui::Ui,
-    theme: &AppTheme,
-    width: &mut f32,
-    dir: f32,
-    bounds: std::ops::RangeInclusive<f32>,
-) {
+fn col_divider_handle(ui: &mut egui::Ui, theme: &AppTheme) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(6.0, 22.0), Sense::drag());
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let col = if resp.hovered() || resp.dragged() {
@@ -1606,8 +1660,40 @@ fn col_divider(
         ],
         egui::Stroke::new(1.0, col),
     );
+    resp
+}
+
+fn col_divider(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    width: &mut f32,
+    dir: f32,
+    bounds: std::ops::RangeInclusive<f32>,
+) {
+    let resp = col_divider_handle(ui, theme);
     if resp.dragged() {
         *width = (*width + resp.drag_delta().x * dir).clamp(*bounds.start(), *bounds.end());
+    }
+}
+
+fn col_pair_divider(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    widths: &mut [f32; 3],
+    left_idx: usize,
+    right_idx: usize,
+    left_bounds: std::ops::RangeInclusive<f32>,
+    right_bounds: std::ops::RangeInclusive<f32>,
+) {
+    let resp = col_divider_handle(ui, theme);
+    if resp.dragged() {
+        let lw = widths[left_idx];
+        let rw = widths[right_idx];
+        let max_inc = (*left_bounds.end() - lw).min(rw - *right_bounds.start()).max(0.0);
+        let max_dec = (lw - *left_bounds.start()).min(*right_bounds.end() - rw).max(0.0);
+        let delta = resp.drag_delta().x.clamp(-max_dec, max_inc);
+        widths[left_idx] = lw + delta;
+        widths[right_idx] = rw - delta;
     }
 }
 

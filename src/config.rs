@@ -1,6 +1,6 @@
 use crate::fs_ops::SortState;
 use crate::i18n::Lang;
-use crate::ui::theme::{AccentColor, ThemeMode};
+use crate::ui::theme::{AccentColor, ThemePreset};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,6 +25,7 @@ pub enum Density {
 #[serde(default)]
 pub struct AppConfig {
     pub dark_mode: bool,
+    pub theme_preset: ThemePreset,
     pub accent: AccentColor,
     pub compact_density: bool,
     pub lang_override: Option<String>,
@@ -46,6 +47,7 @@ pub struct AppConfig {
     pub folder_colors: BTreeMap<PathBuf, String>,
     pub saved_searches: Vec<(String, String)>,
     pub vim_mode: bool,
+    pub list_col_widths: [f32; 3],
     pub window_width: f32,
     pub window_height: f32,
 }
@@ -54,6 +56,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            theme_preset: ThemePreset::Dark,
             accent: AccentColor::Blue,
             compact_density: false,
             lang_override: None,
@@ -75,6 +78,7 @@ impl Default for AppConfig {
             folder_colors: BTreeMap::new(),
             saved_searches: Vec::new(),
             vim_mode: false,
+            list_col_widths: [115.0, 95.0, 100.0],
             window_width: 1160.0,
             window_height: 720.0,
         }
@@ -114,11 +118,13 @@ impl AppConfig {
         }
     }
 
-    pub fn resolved_theme(&self) -> ThemeMode {
-        if self.dark_mode {
-            ThemeMode::Dark
+    pub fn resolved_theme_preset(&self) -> ThemePreset {
+        if !self.dark_mode {
+            ThemePreset::Light
+        } else if self.theme_preset == ThemePreset::Light {
+            ThemePreset::Dark
         } else {
-            ThemeMode::Light
+            self.theme_preset
         }
     }
 

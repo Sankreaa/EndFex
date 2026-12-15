@@ -85,6 +85,7 @@ pub enum CommandBarAction {
     OrganizeScreenshots,
     OpenProjectCode,
     MinimizeToTray,
+    OpenSettings,
     CommandPalette,
 }
 
@@ -373,6 +374,11 @@ pub fn show_command_bar(
             }
             if ui.button("Organize Screenshots (YYYY-MM)").clicked() {
                 action = Some(CommandBarAction::OrganizeScreenshots);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Settings (Ctrl+,)").clicked() {
+                action = Some(CommandBarAction::OpenSettings);
                 ui.close();
             }
         });

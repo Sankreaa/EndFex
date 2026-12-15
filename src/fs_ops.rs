@@ -695,6 +695,12 @@ fn global_index_cache_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("endfex").join("global_index.tsv"))
 }
 
+/// Returns the last-modified timestamp of the persisted global index file.
+pub fn global_index_mtime() -> Option<SystemTime> {
+    let path = global_index_cache_path()?;
+    fs::metadata(path).ok()?.modified().ok()
+}
+
 /// Persists the global search index in a compact TSV file for instant startup search.
 pub fn save_global_index(items: &[IndexedItem]) {
     let Some(path) = global_index_cache_path() else {
@@ -1331,12 +1337,19 @@ pub fn sort_entries(entries: &mut [FileEntry], sort: SortState) {
             SortColumn::Modified => a.modified.cmp(&b.modified),
             SortColumn::Size => {
                 if a.is_dir && b.is_dir {
-                    a.item_count.cmp(&b.item_count)
+                    a.size_bytes
+                        .cmp(&b.size_bytes)
+                        .then_with(|| a.item_count.cmp(&b.item_count))
                 } else {
                     a.size_bytes.cmp(&b.size_bytes)
                 }
             }
-            SortColumn::Kind => a.kind.cmp(&b.kind).then_with(|| a.name_lower.cmp(&b.name_lower)),
+            SortColumn::Kind => a
+                .kind
+                .label(Lang::En)
+                .cmp(b.kind.label(Lang::En))
+                .then_with(|| name_ext(&a.name_lower).cmp(name_ext(&b.name_lower)))
+                .then_with(|| a.name_lower.cmp(&b.name_lower)),
         };
         let ordered = if sort.ascending { ord } else { ord.reverse() };
         if ordered == Ordering::Equal {
@@ -1350,6 +1363,10 @@ pub fn sort_entries(entries: &mut [FileEntry], sort: SortState) {
     } else {
         entries.sort_by(cmp);
     }
+}
+
+fn name_ext(name_lower: &str) -> &str {
+    name_lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("")
 }
 
 /// Queries mounted local disks using `sysinfo` with only the `disk` feature enabled.
@@ -1667,6 +1684,57 @@ mod tests {
         sort_entries(&mut items, SortState::default());
         assert!(items[0].is_dir);
         assert_eq!(items[0].name, "z_folder");
+    }
+
+    #[test]
+    fn sorts_folders_by_computed_size_and_files_by_kind_extension() {
+        let mk = |name: &str, is_dir: bool, size_bytes: u64, item_count: Option<usize>| FileEntry {
+            name: name.into(),
+            name_lower: name.to_lowercase(),
+            path: PathBuf::from(name),
+            is_dir,
+            is_hidden: false,
+            is_symlink: false,
+            is_broken_symlink: false,
+            symlink_target: None,
+            size_bytes,
+            item_count,
+            modified: None,
+            modified_label: "-".into(),
+            size_label: String::new(),
+            kind: classify_path(Path::new(name), is_dir),
+        };
+        let mut folders = vec![
+            mk("small_many", true, 200, Some(20)),
+            mk("big_few", true, 5000, Some(2)),
+        ];
+        sort_entries(
+            &mut folders,
+            SortState {
+                column: SortColumn::Size,
+                ascending: false,
+            },
+        );
+        assert_eq!(folders[0].name, "big_few");
+
+        let mut files = vec![
+            mk("note.txt", false, 10, None),
+            mk("z_first.aex", false, 10, None),
+            mk("a_second.zz", false, 10, None),
+            mk("pic.png", false, 10, None),
+        ];
+        sort_entries(
+            &mut files,
+            SortState {
+                column: SortColumn::Kind,
+                ascending: true,
+            },
+        );
+        // En labels: File (.aex < .zz) < Image < Text
+        assert_eq!(
+            files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["z_first.aex", "a_second.zz", "pic.png", "note.txt"]
+        );
     }
 
     #[test]

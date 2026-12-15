@@ -220,6 +220,29 @@ pub fn kind_for_ext(ext: &str) -> FileKind {
 }
 
 #[cfg(windows)]
+pub fn is_explorer_context_registered() -> bool {
+    win_reg::is_explorer_menu_registered()
+}
+
+#[cfg(not(windows))]
+pub fn is_explorer_context_registered() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn set_explorer_context_registered(enable: bool) -> io::Result<()> {
+    win_reg::set_explorer_menu_registered(enable)
+}
+
+#[cfg(not(windows))]
+pub fn set_explorer_context_registered(_enable: bool) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows Explorer context menu registration is Windows-only",
+    ))
+}
+
+#[cfg(windows)]
 mod win_reg {
     use super::{NewTemplate, NewTemplateAction, kind_for_ext};
     use std::ffi::c_void;
@@ -228,7 +251,9 @@ mod win_reg {
 
     type HKEY = *mut c_void;
     const HKEY_CLASSES_ROOT: HKEY = 0x8000_0000usize as HKEY;
+    const HKEY_CURRENT_USER: HKEY = 0x8000_0001usize as HKEY;
     const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
     const ERROR_SUCCESS: i32 = 0;
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
@@ -243,6 +268,26 @@ mod win_reg {
             sam_desired: u32,
             result: *mut HKEY,
         ) -> i32;
+        fn RegCreateKeyExW(
+            hkey: HKEY,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *mut u16,
+            options: u32,
+            sam_desired: u32,
+            sec: *mut c_void,
+            result: *mut HKEY,
+            disp: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: HKEY,
+            value_name: *const u16,
+            reserved: u32,
+            val_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteTreeW(hkey: HKEY, sub_key: *const u16) -> i32;
         fn RegEnumKeyExW(
             hkey: HKEY,
             index: u32,
@@ -528,6 +573,78 @@ mod win_reg {
         }
 
         out
+    }
+
+    pub fn is_explorer_menu_registered() -> bool {
+        open_key(HKEY_CURRENT_USER, r"Software\Classes\Directory\shell\Endfex").is_some()
+    }
+
+    fn set_sz(key: &RegKey, name: Option<&str>, value: &str) -> std::io::Result<()> {
+        let wide_val = to_wide(value);
+        let wide_name = name.map(to_wide);
+        let name_ptr = wide_name.as_ref().map_or(null(), |w| w.as_ptr());
+        let rc = unsafe {
+            RegSetValueExW(
+                key.0,
+                name_ptr,
+                0,
+                REG_SZ,
+                wide_val.as_ptr() as *const u8,
+                (wide_val.len() * 2) as u32,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(rc))
+        }
+    }
+
+    fn create_key(root: HKEY, subkey: &str) -> std::io::Result<RegKey> {
+        let wide = to_wide(subkey);
+        let mut handle: HKEY = null_mut();
+        let rc = unsafe {
+            RegCreateKeyExW(
+                root,
+                wide.as_ptr(),
+                0,
+                null_mut(),
+                0,
+                KEY_WRITE,
+                null_mut(),
+                &mut handle,
+                null_mut(),
+            )
+        };
+        if rc == ERROR_SUCCESS && !handle.is_null() {
+            Ok(RegKey(handle))
+        } else {
+            Err(std::io::Error::from_raw_os_error(rc))
+        }
+    }
+
+    pub fn set_explorer_menu_registered(enable: bool) -> std::io::Result<()> {
+        let paths = [
+            (r"Software\Classes\Directory\shell\Endfex", "\"%1\""),
+            (r"Software\Classes\Directory\Background\shell\Endfex", "\"%V\""),
+        ];
+        if !enable {
+            for (sub, _) in paths {
+                let w = to_wide(sub);
+                unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr()) };
+            }
+            return Ok(());
+        }
+        let exe = std::env::current_exe()?;
+        let exe_str = exe.to_string_lossy();
+        for (sub, arg) in paths {
+            let k = create_key(HKEY_CURRENT_USER, sub)?;
+            set_sz(&k, None, "Open with Endfex")?;
+            set_sz(&k, Some("Icon"), &format!("{exe_str},0"))?;
+            let cmd_k = create_key(HKEY_CURRENT_USER, &format!("{sub}\\command"))?;
+            set_sz(&cmd_k, None, &format!("\"{exe_str}\" {arg}"))?;
+        }
+        Ok(())
     }
 }
 

@@ -54,10 +54,16 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    let initial_dir = std::env::args()
+        .nth(1)
+        .filter(|a| !a.starts_with('-'))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir());
+
     eframe::run_native(
         "Endfex",
         options,
-        Box::new(|cc| Ok(Box::new(ExplorerApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ExplorerApp::new(cc, initial_dir)))),
     )
 }
 
