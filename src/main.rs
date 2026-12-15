@@ -19,7 +19,16 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     // Optional on-demand elevated helper mode (matches Arke: main UI stays unprivileged).
-    if std::env::args().any(|a| a == "--build-usn-index") {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--elevated-ops")
+        && let Some(task_path) = args.get(pos + 1)
+    {
+        if !ntfs_usn::execute_elevated_ops_file(std::path::Path::new(task_path)) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--build-usn-index") {
         let disks: Vec<std::path::PathBuf> = fs_ops::list_disks()
             .into_iter()
             .map(|d| d.mount_point)

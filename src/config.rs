@@ -16,6 +16,13 @@ pub enum ViewMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictMode {
+    AlwaysAsk,
+    KeepBoth,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Density {
     Comfortable,
     Compact,
@@ -27,11 +34,14 @@ pub struct AppConfig {
     pub dark_mode: bool,
     pub theme_preset: ThemePreset,
     pub accent: AccentColor,
+    pub custom_accent: Option<[u8; 3]>,
     pub compact_density: bool,
     pub lang_override: Option<String>,
     pub show_hidden: bool,
     pub show_preview: bool,
     pub auto_sort_downloads: bool,
+    pub downloads_group_by_date: bool,
+    pub conflict_mode: ConflictMode,
     pub download_custom_rules: BTreeMap<String, String>,
     pub view_mode: ViewMode,
     pub custom_pins: Vec<PathBuf>,
@@ -58,11 +68,14 @@ impl Default for AppConfig {
             dark_mode: true,
             theme_preset: ThemePreset::Dark,
             accent: AccentColor::Blue,
+            custom_accent: None,
             compact_density: false,
             lang_override: None,
             show_hidden: false,
             show_preview: true,
             auto_sort_downloads: true,
+            downloads_group_by_date: true,
+            conflict_mode: ConflictMode::AlwaysAsk,
             download_custom_rules: BTreeMap::new(),
             view_mode: ViewMode::List,
             custom_pins: Vec::new(),
@@ -86,10 +99,17 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn is_portable() -> bool {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("portable").exists()))
+            .unwrap_or(false)
+    }
+
     fn config_path() -> Option<PathBuf> {
-        if let Ok(exe) = std::env::current_exe()
+        if Self::is_portable()
+            && let Ok(exe) = std::env::current_exe()
             && let Some(exe_dir) = exe.parent()
-            && exe_dir.join("portable").exists()
         {
             return Some(exe_dir.join("config.json"));
         }
@@ -131,6 +151,12 @@ impl AppConfig {
     pub fn resolved_lang(&self) -> Lang {
         match self.lang_override.as_deref() {
             Some("id") => Lang::Id,
+            Some("ja" | "jp") => Lang::Ja,
+            Some("ko" | "kr") => Lang::Ko,
+            Some("zh" | "cn") => Lang::Zh,
+            Some("es") => Lang::Es,
+            Some("fr") => Lang::Fr,
+            Some("de") => Lang::De,
             Some("en") => Lang::En,
             _ => Lang::detect_system(),
         }

@@ -158,6 +158,23 @@ pub struct AppTheme {
 }
 
 impl AppTheme {
+    pub fn from_config(
+        preset: ThemePreset,
+        accent_choice: AccentColor,
+        custom_accent: Option<[u8; 3]>,
+    ) -> Self {
+        let mut t = Self::from_preset(preset, accent_choice);
+        if let Some([r, g, b]) = custom_accent {
+            let c = Color32::from_rgb(r, g, b);
+            t.accent = c;
+            t.folder_outline = c;
+            if t.mode == ThemeMode::Dark {
+                t.selected_stroke = c;
+            }
+        }
+        t
+    }
+
     pub fn from_preset(preset: ThemePreset, accent_choice: AccentColor) -> Self {
         let mode = preset.mode();
         let (accent, folder_outline) = accent_choice.colors(mode);

@@ -263,12 +263,24 @@ fn lang_to_u8(lang: Lang) -> u8 {
     match lang {
         Lang::En => 0,
         Lang::Id => 1,
+        Lang::Ja => 2,
+        Lang::Ko => 3,
+        Lang::Zh => 4,
+        Lang::Es => 5,
+        Lang::Fr => 6,
+        Lang::De => 7,
     }
 }
 
 fn u8_to_lang(v: u8) -> Lang {
     match v {
         1 => Lang::Id,
+        2 => Lang::Ja,
+        3 => Lang::Ko,
+        4 => Lang::Zh,
+        5 => Lang::Es,
+        6 => Lang::Fr,
+        7 => Lang::De,
         _ => Lang::En,
     }
 }

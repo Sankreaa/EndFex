@@ -193,6 +193,7 @@ pub fn show_file_view(
                 folder_colors,
                 has_clipboard,
                 in_virtual_zip,
+                sort,
                 group_by_date,
                 collapsed_groups,
                 internal_drag,
@@ -332,6 +333,7 @@ fn show_list_rows(
     folder_colors: &BTreeMap<PathBuf, String>,
     has_clipboard: bool,
     in_virtual_zip: bool,
+    sort: SortState,
     group_by_date: bool,
     collapsed_groups: &mut BTreeSet<DateGroup>,
     internal_drag: &mut Option<Vec<PathBuf>>,
@@ -364,8 +366,13 @@ fn show_list_rows(
             grouped.entry(g).or_default().push(idx);
         }
         let mut out = Vec::with_capacity(visible_indices.len() + 6);
-        for (grp, mut idxs) in grouped {
-            idxs.sort_unstable_by(|&a, &b| entries[b].modified.cmp(&entries[a].modified));
+        let reverse_groups = sort.column == SortColumn::Modified && sort.ascending;
+        let iter: Box<dyn Iterator<Item = (DateGroup, Vec<usize>)>> = if reverse_groups {
+            Box::new(grouped.into_iter().rev())
+        } else {
+            Box::new(grouped.into_iter())
+        };
+        for (grp, idxs) in iter {
             let count = idxs.len();
             out.push(ListRow::GroupHeader(grp, count));
             if !collapsed_groups.contains(&grp) {
@@ -876,8 +883,14 @@ fn show_empty_space_context_menu(
             ui.close();
         }
         let new_lbl = match lang {
-            Lang::En => "  +   New File / Shortcut",
             Lang::Id => "  +   File / Pintasan Baru",
+            Lang::Ja => "  +   新規ファイル / ショートカット",
+            Lang::Ko => "  +   새 파일 / 바로 가기",
+            Lang::Zh => "  +   新建文件 / 快捷方式",
+            Lang::Es => "  +   Nuevo archivo / Acceso",
+            Lang::Fr => "  +   Nouveau fichier / Raccourci",
+            Lang::De => "  +   Neue Datei / Verknüpfung",
+            _ => "  +   New File / Shortcut",
         };
         ui.menu_button(new_lbl, |ui| {
             if ui.button(lang.new_shortcut_menu()).clicked() {
@@ -924,8 +937,14 @@ fn show_empty_space_context_menu(
             ui.close();
         }
         let refresh_lbl = match lang {
-            Lang::En => "Refresh",
             Lang::Id => "Muat Ulang",
+            Lang::Ja => "最新の情報に更新",
+            Lang::Ko => "새로 고침",
+            Lang::Zh => "刷新",
+            Lang::Es => "Actualizar",
+            Lang::Fr => "Actualiser",
+            Lang::De => "Aktualisieren",
+            _ => "Refresh",
         };
         if ctx_menu_row(
             ui,
@@ -943,8 +962,14 @@ fn show_empty_space_context_menu(
             ui.close();
         }
         let sort_lbl = match lang {
-            Lang::En => "  ↕   Sort by",
             Lang::Id => "  ↕   Urutkan",
+            Lang::Ja => "  ↕   並べ替え",
+            Lang::Ko => "  ↕   정렬 기준",
+            Lang::Zh => "  ↕   排序方式",
+            Lang::Es => "  ↕   Ordenar por",
+            Lang::Fr => "  ↕   Trier par",
+            Lang::De => "  ↕   Sortieren nach",
+            _ => "  ↕   Sort by",
         };
         ui.menu_button(sort_lbl, |ui| {
             for (col, label) in [

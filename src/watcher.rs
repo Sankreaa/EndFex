@@ -10,6 +10,7 @@ pub struct DirWatcher {
     watched_path: Option<PathBuf>,
     last_refresh: Instant,
     pending_event: bool,
+    pending_paths: Vec<PathBuf>,
 }
 
 impl DirWatcher {
@@ -27,6 +28,7 @@ impl DirWatcher {
             watched_path: None,
             last_refresh: Instant::now(),
             pending_event: false,
+            pending_paths: Vec::new(),
         }
     }
 
@@ -47,16 +49,27 @@ impl DirWatcher {
         // Drain stale events from previous directory.
         while self.rx.try_recv().is_ok() {}
         self.pending_event = false;
+        self.pending_paths.clear();
     }
 
-    /// Returns `true` when the active directory should be re-scanned (debounced to 350ms).
-    pub fn poll_should_refresh(&mut self) -> bool {
+    /// Returns changed paths when the active directory should be re-scanned (debounced to 350ms).
+    /// Ignores access and metadata-only events so reading thumbnails never triggers a flicker loop.
+    pub fn poll_changes(&mut self) -> Option<Vec<PathBuf>> {
         let mut saw_change = false;
         while let Ok(res) = self.rx.try_recv() {
-            if let Ok(event) = res
-                && !event.kind.is_access()
-            {
-                saw_change = true;
+            if let Ok(event) = res {
+                let is_metadata_only = matches!(
+                    event.kind,
+                    notify::EventKind::Modify(notify::event::ModifyKind::Metadata(_))
+                );
+                if !event.kind.is_access() && !is_metadata_only {
+                    saw_change = true;
+                    for p in event.paths {
+                        if !self.pending_paths.contains(&p) {
+                            self.pending_paths.push(p);
+                        }
+                    }
+                }
             }
         }
         if saw_change {
@@ -65,8 +78,8 @@ impl DirWatcher {
         if self.pending_event && self.last_refresh.elapsed() >= Duration::from_millis(350) {
             self.pending_event = false;
             self.last_refresh = Instant::now();
-            return true;
+            return Some(std::mem::take(&mut self.pending_paths));
         }
-        false
+        None
     }
 }

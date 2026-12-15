@@ -3,6 +3,7 @@ pub mod file_view;
 pub mod home_view;
 pub mod icons;
 pub mod preview;
+pub mod settings_modal;
 pub mod sidebar;
 pub mod tabbar;
 pub mod theme;

@@ -61,16 +61,128 @@ pub fn spawn_elevated_index_rebuild() -> io::Result<()> {
     ))
 }
 
-/// Retries a single copy or move operation with a Windows UAC prompt (`runas`) when hitting
-/// `PermissionDenied` (`os error 5`) on protected locations like `Program Files`.
+/// Returns `true` if the current process is already running with elevated Administrator privileges.
 #[cfg(windows)]
-pub fn run_elevated_copy_or_move(
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    is_move: bool,
-) -> io::Result<()> {
+pub fn is_process_elevated() -> bool {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_info_class: u32,
+            token_info: *mut c_void,
+            token_info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+    }
+
+    let mut token: *mut c_void = null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 || token.is_null() {
+        return false;
+    }
+    let mut elevation: u32 = 0;
+    let mut ret_len: u32 = 0;
+    let got = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevation as *mut u32).cast::<c_void>(),
+            4,
+            &mut ret_len,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    got != 0 && elevation != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_process_elevated() -> bool {
+    false
+}
+
+/// Relaunches the current Endfex executable with Windows Administrator (UAC) privileges,
+/// optionally opening `initial_dir`.
+#[cfg(windows)]
+pub fn relaunch_as_admin(initial_dir: Option<&std::path::Path>) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::ptr::null;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    let exe = std::env::current_exe()?;
+    let to_w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = to_w("runas");
+    let file = to_w(&exe.to_string_lossy());
+    let arg_str = initial_dir
+        .map(|d| format!("\"{}\"", d.to_string_lossy()))
+        .unwrap_or_default();
+    let params = to_w(&arg_str);
+    let param_ptr = if arg_str.is_empty() { null() } else { params.as_ptr() };
+    // SW_SHOWNORMAL = 1
+    let res = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), param_ptr, null(), 1) };
+    if res <= 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Administrator elevation cancelled",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_as_admin(_initial_dir: Option<&std::path::Path>) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "UAC elevation is Windows-only",
+    ))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum ElevatedOp {
+    CopyOrMove {
+        items: Vec<(PathBuf, PathBuf)>,
+        is_move: bool,
+        overwrite: bool,
+    },
+    DeleteToTrash(Vec<PathBuf>),
+    Rename(Vec<(PathBuf, PathBuf)>),
+    CreateDir(PathBuf),
+    WriteFile { path: PathBuf, bytes: Vec<u8> },
+}
+
+/// Runs an `ElevatedOp` payload inside an elevated `endfex.exe --elevated-ops <json>` helper
+/// (no PowerShell needed; UAC prompt displays Endfex itself).
+#[cfg(windows)]
+fn run_elevated_op(op: &ElevatedOp) -> io::Result<()> {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
     const INFINITE: u32 = 0xFFFF_FFFF;
@@ -105,24 +217,20 @@ pub fn run_elevated_copy_or_move(
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
-    let ps_cmd = if is_move {
-        format!(
-            "Move-Item -LiteralPath '{}' -Destination '{}' -Force -ErrorAction Stop",
-            esc(src),
-            esc(dst)
-        )
-    } else {
-        format!(
-            "Copy-Item -LiteralPath '{}' -Destination '{}' -Recurse -Force -ErrorAction Stop",
-            esc(src),
-            esc(dst)
-        )
-    };
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let task_path =
+        std::env::temp_dir().join(format!("endfex_op_{}_{nonce}.json", std::process::id()));
+    let json = serde_json::to_vec(op).map_err(io::Error::other)?;
+    std::fs::write(&task_path, json)?;
+
+    let exe = std::env::current_exe()?;
     let to_w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let verb = to_w("runas");
-    let file = to_w("powershell.exe");
-    let params = to_w(&format!("-NoProfile -Command \"{}\"", ps_cmd.replace('"', "\\\"")));
+    let file = to_w(&exe.to_string_lossy());
+    let params = to_w(&format!("--elevated-ops \"{}\"", task_path.to_string_lossy()));
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cb_size = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -135,21 +243,22 @@ pub fn run_elevated_copy_or_move(
 
     let ok = unsafe { ShellExecuteExW(&mut sei) };
     if ok == 0 {
+        let _ = std::fs::remove_file(&task_path);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Access denied (UAC cancelled or declined)",
         ));
     }
-    if sei.h_process.is_null() {
-        return Ok(());
-    }
-    unsafe { WaitForSingleObject(sei.h_process, INFINITE) };
-    let mut exit_code = 1u32;
-    unsafe {
-        GetExitCodeProcess(sei.h_process, &mut exit_code);
-        CloseHandle(sei.h_process);
+    let mut exit_code = 0u32;
+    if !sei.h_process.is_null() {
+        unsafe {
+            WaitForSingleObject(sei.h_process, INFINITE);
+            GetExitCodeProcess(sei.h_process, &mut exit_code);
+            CloseHandle(sei.h_process);
+        }
     }
     let _ = null_mut::<c_void>();
+    let _ = std::fs::remove_file(&task_path);
     if exit_code == 0 {
         Ok(())
     } else {
@@ -161,15 +270,106 @@ pub fn run_elevated_copy_or_move(
 }
 
 #[cfg(not(windows))]
-pub fn run_elevated_copy_or_move(
-    _src: &std::path::Path,
-    _dst: &std::path::Path,
-    _is_move: bool,
-) -> io::Result<()> {
+fn run_elevated_op(_op: &ElevatedOp) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Elevated file operations are Windows-only",
     ))
+}
+
+/// Executes an `ElevatedOp` JSON file from the elevated `--elevated-ops` helper entrypoint.
+pub fn execute_elevated_ops_file(task_path: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(task_path) else {
+        return false;
+    };
+    let Ok(op) = serde_json::from_slice::<ElevatedOp>(&bytes) else {
+        return false;
+    };
+    match op {
+        ElevatedOp::CopyOrMove {
+            items,
+            is_move,
+            overwrite,
+        } => {
+            for (src, dst) in items {
+                if overwrite && dst.exists() {
+                    let rm = if dst.is_dir() {
+                        std::fs::remove_dir_all(&dst)
+                    } else {
+                        std::fs::remove_file(&dst)
+                    };
+                    if rm.is_err() {
+                        return false;
+                    }
+                }
+                let res = if is_move {
+                    crate::fs_ops::move_path(&src, &dst)
+                } else {
+                    crate::fs_ops::copy_recursive(&src, &dst)
+                };
+                if res.is_err() {
+                    return false;
+                }
+            }
+            true
+        }
+        ElevatedOp::DeleteToTrash(paths) => crate::fs_ops::move_to_trash(&paths).is_ok(),
+        ElevatedOp::Rename(pairs) => {
+            for (from, to) in pairs {
+                if from != to && (to.exists() || std::fs::rename(&from, &to).is_err()) {
+                    return false;
+                }
+            }
+            true
+        }
+        ElevatedOp::CreateDir(path) => std::fs::create_dir_all(&path).is_ok(),
+        ElevatedOp::WriteFile { path, bytes } => std::fs::write(&path, bytes).is_ok(),
+    }
+}
+
+/// Retries a batch of copy/move operations in a single Windows UAC prompt (`runas`).
+pub fn run_elevated_copy_or_move_batch(
+    items: &[(PathBuf, PathBuf)],
+    is_move: bool,
+    overwrite: bool,
+) -> io::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    run_elevated_op(&ElevatedOp::CopyOrMove {
+        items: items.to_vec(),
+        is_move,
+        overwrite,
+    })
+}
+
+/// Moves protected files/folders (e.g. in `Program Files`) to Recycle Bin via a single UAC prompt.
+pub fn run_elevated_delete_to_trash(paths: &[PathBuf]) -> io::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    run_elevated_op(&ElevatedOp::DeleteToTrash(paths.to_vec()))
+}
+
+/// Renames protected files/folders via a single Windows UAC prompt.
+pub fn run_elevated_rename_batch(pairs: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    run_elevated_op(&ElevatedOp::Rename(pairs.to_vec()))
+}
+
+/// Creates a directory in a protected location via Windows UAC prompt.
+pub fn run_elevated_create_dir(path: &std::path::Path) -> io::Result<()> {
+    run_elevated_op(&ElevatedOp::CreateDir(path.to_path_buf()))
+}
+
+/// Writes a file in a protected location via Windows UAC prompt.
+pub fn run_elevated_write_file(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    run_elevated_op(&ElevatedOp::WriteFile {
+        path: path.to_path_buf(),
+        bytes: bytes.to_vec(),
+    })
 }
 
 #[cfg(windows)]

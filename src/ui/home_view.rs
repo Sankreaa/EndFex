@@ -51,7 +51,7 @@ pub fn show_home_view(
             let unit = match (lang, visible_indices.len()) {
                 (Lang::En, 1) => "item",
                 (Lang::En, _) => "items",
-                (Lang::Id, _) => "item",
+                _ => "item",
             };
             ui.label(
                 RichText::new(format!("{path_display} · {} {unit}", visible_indices.len()))

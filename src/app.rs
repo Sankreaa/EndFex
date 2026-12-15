@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, ViewMode};
+use crate::config::{AppConfig, ConflictMode, ViewMode};
 use crate::downloads_sorter::{DownloadsAutoSorter, sort_directory_now};
 use crate::fs_ops::{
     ConflictPolicy, DateGroup, DiskInfo, DuplicateGroup, FileConflict, FileEntry, FileHashes,
@@ -11,21 +11,27 @@ use crate::fs_ops::{
 };
 use crate::fs_worker::{FsWorker, PreviewPayload, WorkerCommand, WorkerEvent};
 use crate::i18n::Lang;
-use crate::ntfs_usn::spawn_elevated_index_rebuild;
-use crate::ole_drag::start_external_file_drag;
+use crate::ntfs_usn::{
+    is_process_elevated, relaunch_as_admin, run_elevated_write_file, spawn_elevated_index_rebuild,
+};
+use crate::ole_drag::{
+    get_clipboard_files, get_clipboard_sequence_number, has_clipboard_files, set_clipboard_files,
+    start_external_file_drag,
+};
 use crate::shell_new::{
     NewTemplate, builtin_templates, create_from_template, create_windows_shortcut,
     discover_templates, is_explorer_context_registered, set_explorer_context_registered,
 };
-use crate::thumbnails::ThumbnailLoader;
+use crate::thumbnails::{ThumbnailLoader, clear_disk_thumb_cache};
 use crate::tray::{SystemTray, TrayEvent};
 use crate::ui::commandbar::{CommandBarAction, TypeFilter, show_command_bar};
 use crate::ui::file_view::{FileViewAction, show_file_view};
 use crate::ui::home_view::{HomeAction, show_home_view};
 use crate::ui::preview::{PreviewAction, PreviewContent, show_preview_panel};
+use crate::ui::settings_modal::{SettingsAction, SettingsTab, show_settings_modal};
 use crate::ui::sidebar::{SidebarAction, SidebarData, show_sidebar};
 use crate::ui::tabbar::{TabBarAction, TabDescriptor, show_tabbar, tab_title_for_path};
-use crate::ui::theme::{AccentColor, AppTheme, ThemePreset};
+use crate::ui::theme::{AppTheme, ThemePreset};
 use crate::ui::topbar::{TopbarAction, show_topbar};
 use crate::ui::tree_miller::{TreeMillerAction, show_miller_view, show_tree_view};
 use crate::ui::treemap::{TreemapAction, show_treemap};
@@ -265,6 +271,7 @@ pub struct ExplorerApp {
     indexing_global: bool,
 
     clipboard: Option<ClipboardState>,
+    clipboard_seq: u32,
     internal_drag: Option<Vec<PathBuf>>,
     marquee_start: Option<egui::Pos2>,
     inline_rename: Option<(PathBuf, String)>,
@@ -294,13 +301,21 @@ pub struct ExplorerApp {
     grid_cols: usize,
     global_index_mtime: Option<SystemTime>,
     explorer_ctx_registered: bool,
+    is_admin: bool,
+    cjk_fonts_loaded: bool,
+    settings_tab: SettingsTab,
+    settings_search: String,
     modal: Option<ModalDialog>,
 }
 
 impl ExplorerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_dir: Option<PathBuf>) -> Self {
         let config = AppConfig::load();
-        let theme = AppTheme::from_preset(config.resolved_theme_preset(), config.accent);
+        let theme = AppTheme::from_config(
+            config.resolved_theme_preset(),
+            config.accent,
+            config.custom_accent,
+        );
         theme.apply(&cc.egui_ctx);
 
         let lang = config.resolved_lang();
@@ -334,6 +349,11 @@ impl ExplorerApp {
         if tabs.is_empty() {
             tabs.push(TabState::new(next_id, fallback_path));
             next_id += 1;
+        }
+        if !config.downloads_group_by_date {
+            for t in &mut tabs {
+                t.group_by_date = false;
+            }
         }
         let mut active_tab = config.saved_active_tab.min(tabs.len() - 1);
         if let Some(dir) = initial_dir.filter(|p| p.is_dir()) {
@@ -399,6 +419,7 @@ impl ExplorerApp {
             global_index: Vec::new(),
             indexing_global: false,
             clipboard: None,
+            clipboard_seq: 0,
             internal_drag: None,
             marquee_start: None,
             inline_rename: None,
@@ -428,8 +449,13 @@ impl ExplorerApp {
             grid_cols: 4,
             global_index_mtime: None,
             explorer_ctx_registered: is_explorer_context_registered(),
+            is_admin: is_process_elevated(),
+            cjk_fonts_loaded: false,
+            settings_tab: SettingsTab::General,
+            settings_search: String::new(),
             modal: None,
         };
+        app.ensure_cjk_fonts_loaded(&cc.egui_ctx);
         app.request_scan_by_id(active_tab_id);
         if let Some(sid) = split_id {
             app.request_scan_by_id(sid);
@@ -509,17 +535,90 @@ impl ExplorerApp {
                 is_move,
             });
         } else {
-            self.modal = Some(ModalDialog::Conflict {
-                sources: filtered,
-                target_dir,
-                is_move,
-                conflicts,
-            });
+            match self.config.conflict_mode {
+                ConflictMode::AlwaysAsk => {
+                    self.modal = Some(ModalDialog::Conflict {
+                        sources: filtered,
+                        target_dir,
+                        is_move,
+                        conflicts,
+                    });
+                }
+                ConflictMode::KeepBoth => {
+                    self.worker.send(WorkerCommand::PasteWithPolicy {
+                        sources: filtered,
+                        target_dir,
+                        is_move,
+                        policy: ConflictPolicy::KeepBoth,
+                    });
+                }
+                ConflictMode::Overwrite => {
+                    self.worker.send(WorkerCommand::PasteWithPolicy {
+                        sources: filtered,
+                        target_dir,
+                        is_move,
+                        policy: ConflictPolicy::Overwrite,
+                    });
+                }
+            }
         }
     }
 
     fn execute_drop_into(&mut self, sources: Vec<PathBuf>, target_dir: PathBuf, is_copy: bool) {
         self.start_paste_or_conflict(sources, target_dir, !is_copy);
+    }
+
+    fn set_clipboard(&mut self, paths: Vec<PathBuf>, is_move: bool, toast: String) {
+        if !is_move {
+            set_clipboard_files(&paths);
+            self.clipboard_seq = get_clipboard_sequence_number();
+        }
+        self.set_toast(toast);
+        self.clipboard = Some(ClipboardState { paths, is_move });
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        let target_dir = self.pane().current_path.clone();
+        let seq = get_clipboard_sequence_number();
+        if seq != self.clipboard_seq && has_clipboard_files() {
+            let ext_paths = get_clipboard_files();
+            if !ext_paths.is_empty() {
+                self.start_paste_or_conflict(ext_paths, target_dir, false);
+                return;
+            }
+        }
+        if let Some(cb) = self.clipboard.clone() {
+            self.start_paste_or_conflict(cb.paths, target_dir, cb.is_move);
+            if cb.is_move {
+                self.clipboard = None;
+            }
+            return;
+        }
+        if has_clipboard_files() {
+            let ext_paths = get_clipboard_files();
+            if !ext_paths.is_empty() {
+                self.start_paste_or_conflict(ext_paths, target_dir, false);
+            }
+        }
+    }
+
+    fn create_template_in_active_dir(&mut self, idx: usize) {
+        if let Some(tmpl) = self.new_templates.get(idx).cloned() {
+            let dir = self.pane().current_path.clone();
+            match create_from_template(&dir, &tmpl, self.lang) {
+                Ok(dest) => {
+                    let created_name = dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| tmpl.label.clone());
+                    self.pending_inline_rename = Some(dest);
+                    self.set_toast(self.lang.created_toast(&created_name));
+                    let id = self.pane().id;
+                    self.request_scan_by_id(id);
+                }
+                Err(e) => self.set_toast(format!("{e}")),
+            }
+        }
     }
 
     fn open_new_tab(&mut self, path: PathBuf) {
@@ -611,6 +710,7 @@ impl ExplorerApp {
             self.config.view_mode = vm;
         }
         let saved_sort = self.config.folder_sorts.get(&target).copied();
+        let group_dl = self.config.downloads_group_by_date;
         let id = {
             let tab = self.pane_mut();
             if let Some(s) = saved_sort {
@@ -622,7 +722,8 @@ impl ExplorerApp {
             }
             tab.current_path = target.clone();
             tab.virtual_zip = None;
-            tab.group_by_date = dirs::download_dir().as_deref() == Some(target.as_path());
+            tab.group_by_date =
+                group_dl && dirs::download_dir().as_deref() == Some(target.as_path());
             tab.collapsed_groups.clear();
             tab.path_input = target.to_string_lossy().into_owned();
             tab.editing_path = false;
@@ -908,13 +1009,48 @@ impl ExplorerApp {
         }
     }
 
-    fn toggle_language(&mut self) {
-        self.lang = self.lang.toggle();
-        self.config.lang_override = Some(match self.lang {
-            Lang::En => "en".to_owned(),
-            Lang::Id => "id".to_owned(),
-        });
+    fn ensure_cjk_fonts_loaded(&mut self, ctx: &egui::Context) {
+        if self.cjk_fonts_loaded || !matches!(self.lang, Lang::Ja | Lang::Ko | Lang::Zh) {
+            return;
+        }
+        self.cjk_fonts_loaded = true;
+        #[cfg(windows)]
+        {
+            let mut fonts = egui::FontDefinitions::default();
+            let win_fonts = std::env::var("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(r"C:\Windows"))
+                .join("Fonts");
+            let candidates = [
+                ("jp_yugoth", "YuGothM.ttc"),
+                ("jp_meiryo", "meiryo.ttc"),
+                ("kr_malgun", "malgun.ttf"),
+                ("cn_msyh", "msyh.ttc"),
+            ];
+            for (name, file) in candidates {
+                let p = win_fonts.join(file);
+                if let Ok(bytes) = fs::read(&p) {
+                    fonts
+                        .font_data
+                        .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+                    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                        fam.push(name.to_owned());
+                    }
+                    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                        fam.push(name.to_owned());
+                    }
+                }
+            }
+            ctx.set_fonts(fonts);
+        }
+        let _ = ctx;
+    }
+
+    fn set_language(&mut self, ctx: &egui::Context, new_lang: Lang) {
+        self.lang = new_lang;
+        self.config.lang_override = Some(new_lang.config_key().to_owned());
         self.config.save();
+        self.ensure_cjk_fonts_loaded(ctx);
         self.downloads_sorter.set_lang(self.lang);
         self.sidebar_data = SidebarData::detect(detect_onedrive_dir(), self.lang);
         for tab in &mut self.tabs {
@@ -925,6 +1061,20 @@ impl ExplorerApp {
         }
     }
 
+    fn toggle_language(&mut self, ctx: &egui::Context) {
+        let next = self.lang.toggle();
+        self.set_language(ctx, next);
+    }
+
+    fn apply_current_theme(&mut self, ctx: &egui::Context) {
+        self.theme = AppTheme::from_config(
+            self.config.resolved_theme_preset(),
+            self.config.accent,
+            self.config.custom_accent,
+        );
+        self.theme.apply(ctx);
+    }
+
     fn toggle_theme(&mut self, ctx: &egui::Context) {
         self.config.dark_mode = !self.config.dark_mode;
         self.config.theme_preset = if self.config.dark_mode {
@@ -933,15 +1083,30 @@ impl ExplorerApp {
             ThemePreset::Light
         };
         self.config.save();
-        self.theme = AppTheme::from_preset(self.config.resolved_theme_preset(), self.config.accent);
-        self.theme.apply(ctx);
+        self.apply_current_theme(ctx);
     }
 
     fn cycle_accent(&mut self, ctx: &egui::Context) {
         self.config.accent = self.config.accent.next();
+        self.config.custom_accent = None;
         self.config.save();
-        self.theme = AppTheme::from_preset(self.config.resolved_theme_preset(), self.config.accent);
-        self.theme.apply(ctx);
+        self.apply_current_theme(ctx);
+    }
+
+    fn restart_as_admin(&mut self, ctx: &egui::Context) {
+        if self.is_admin {
+            self.set_toast("Already running as Administrator");
+            return;
+        }
+        self.config.saved_tabs = self.tabs.iter().map(|t| t.current_path.clone()).collect();
+        self.config.saved_active_tab = self.active_tab;
+        self.config.saved_split_path = self.split_pane.as_ref().map(|p| p.current_path.clone());
+        self.config.save();
+        let cur = self.pane().current_path.clone();
+        match relaunch_as_admin(Some(&cur)) {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.set_toast(format!("{e}")),
+        }
     }
 
     fn toggle_density(&mut self) {
@@ -1430,9 +1595,12 @@ impl ExplorerApp {
             }
         }
 
-        if self.watcher.poll_should_refresh() && !self.pane().loading {
-            let dir = self.pane().current_path.clone();
-            self.invalidate_thumbnails_in(&dir);
+        if let Some(changed_paths) = self.watcher.poll_changes()
+            && !self.pane().loading
+        {
+            if !changed_paths.is_empty() {
+                self.invalidate_thumbnail_paths(&changed_paths);
+            }
             let id = self.pane().id;
             self.request_scan_by_id(id);
         }
@@ -1475,9 +1643,11 @@ impl ExplorerApp {
                 if self.thumb_textures.insert(res.path.clone(), tex).is_none() {
                     self.thumb_order.push_back(res.path);
                 }
-                while self.thumb_order.len() > 120 {
-                    if let Some(oldest) = self.thumb_order.pop_front() {
-                        self.thumb_textures.remove(&oldest);
+                while self.thumb_textures.len() > 256 {
+                    let Some(oldest) = self.thumb_order.pop_front() else {
+                        break;
+                    };
+                    if self.thumb_textures.remove(&oldest).is_some() {
                         self.thumb_requested.remove(&oldest);
                     }
                 }
@@ -1488,6 +1658,15 @@ impl ExplorerApp {
     fn invalidate_thumbnails_in(&mut self, dir: &Path) {
         self.thumb_textures.retain(|p, _| p.parent() != Some(dir));
         self.thumb_requested.retain(|p| p.parent() != Some(dir));
+        self.thumb_order.retain(|p| p.parent() != Some(dir));
+    }
+
+    fn invalidate_thumbnail_paths(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            self.thumb_textures.remove(p);
+            self.thumb_requested.remove(p);
+        }
+        self.thumb_order.retain(|p| !paths.contains(p));
     }
 
     fn refresh_tabs_at(&mut self, dir: &Path) {
@@ -1546,11 +1725,8 @@ impl ExplorerApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.worker.send(WorkerCommand::Paste {
-                sources: dropped,
-                target_dir: self.pane().current_path.clone(),
-                is_move: false,
-            });
+            let target_dir = self.pane().current_path.clone();
+            self.start_paste_or_conflict(dropped, target_dir, false);
         }
     }
 
@@ -1823,11 +1999,8 @@ impl ExplorerApp {
                 } else {
                     format!("{} items", paths.len())
                 };
-                self.set_toast(self.lang.copied_toast(&label));
-                self.clipboard = Some(ClipboardState {
-                    paths,
-                    is_move: false,
-                });
+                let toast = self.lang.copied_toast(&label);
+                self.set_clipboard(paths, false, toast);
             }
         }
 
@@ -1843,22 +2016,13 @@ impl ExplorerApp {
                 } else {
                     format!("{} items", paths.len())
                 };
-                self.set_toast(self.lang.cut_toast(&label));
-                self.clipboard = Some(ClipboardState {
-                    paths,
-                    is_move: true,
-                });
+                let toast = self.lang.cut_toast(&label);
+                self.set_clipboard(paths, true, toast);
             }
         }
 
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V))
-            && let Some(cb) = self.clipboard.clone()
-        {
-            let target_dir = self.pane().current_path.clone();
-            self.start_paste_or_conflict(cb.paths, target_dir, cb.is_move);
-            if cb.is_move {
-                self.clipboard = None;
-            }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V)) {
+            self.paste_from_clipboard();
         }
 
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::N)) {
@@ -1881,60 +2045,188 @@ impl ExplorerApp {
                 is_move,
                 conflicts,
             } => {
-                egui::Window::new("File Conflict")
+                let card_frame = Frame::new()
+                    .fill(self.theme.bg_app)
+                    .stroke(Stroke::new(1.0, self.theme.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(22))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(70),
+                    });
+                egui::Window::new("file_conflict_modal")
+                    .title_bar(false)
                     .collapsible(false)
                     .resizable(false)
+                    .frame(card_frame)
                     .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
-                        ui.set_min_width(420.0);
-                        ui.label(format!(
-                            "{} conflicting item(s) in {}",
-                            conflicts.len(),
-                            target_dir.display()
-                        ));
-                        ui.separator();
-                        egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                            for c in conflicts.iter().take(10) {
-                                let name = c.dest.file_name().unwrap_or_default().to_string_lossy();
-                                ui.label(RichText::new(name.as_ref()).strong());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Source: {} · {}   |   Existing: {} · {}",
-                                        format_size(c.src_size, self.lang),
-                                        format_modified(c.src_modified, self.lang),
-                                        format_size(c.dst_size, self.lang),
-                                        format_modified(c.dst_modified, self.lang),
-                                    ))
-                                    .size(11.5)
-                                    .color(self.theme.text_secondary),
-                                );
-                                ui.add_space(4.0);
-                            }
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            for (lbl, pol) in [
-                                ("Overwrite", ConflictPolicy::Overwrite),
-                                ("Skip", ConflictPolicy::Skip),
-                                ("Keep Both", ConflictPolicy::KeepBoth),
-                                ("If Newer", ConflictPolicy::OverwriteIfNewer),
-                            ] {
-                                if ui.button(lbl).clicked() {
-                                    self.worker.send(WorkerCommand::PasteWithPolicy {
-                                        sources: sources.clone(),
-                                        target_dir: target_dir.clone(),
-                                        is_move: *is_move,
-                                        policy: pol,
-                                    });
-                                    keep_open = false;
+                        ui.set_width(470.0);
+                        let heading = if conflicts.len() == 1 {
+                            "Replace this file?".to_owned()
+                        } else {
+                            format!("Replace {} files?", conflicts.len())
+                        };
+                        ui.label(
+                            RichText::new(heading)
+                                .size(18.0)
+                                .strong()
+                                .color(self.theme.text_primary),
+                        );
+                        ui.add_space(10.0);
+
+                        if conflicts.len() == 1 {
+                            let c = &conflicts[0];
+                            let name = c.dest.file_name().unwrap_or_default().to_string_lossy();
+                            let src_sz = format_size(c.src_size, self.lang);
+                            let dst_sz = format_size(c.dst_size, self.lang);
+                            let src_dt = format_modified(c.src_modified, self.lang);
+                            let dst_dt = format_modified(c.dst_modified, self.lang);
+                            let tail = if src_sz == dst_sz && src_dt == dst_dt {
+                                format!(
+                                    " already exists in this folder. Both copies are {src_sz} and dated {src_dt}."
+                                )
+                            } else {
+                                format!(
+                                    " already exists in this folder. Incoming is {src_sz} ({src_dt}); existing is {dst_sz} ({dst_dt})."
+                                )
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                name.as_ref(),
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(13.5),
+                                    color: self.theme.text_primary,
+                                    ..Default::default()
+                                },
+                            );
+                            job.append(
+                                &tail,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(13.5),
+                                    color: self.theme.text_secondary,
+                                    ..Default::default()
+                                },
+                            );
+                            ui.label(job);
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} items already exist in this folder:",
+                                    conflicts.len()
+                                ))
+                                .size(13.5)
+                                .color(self.theme.text_secondary),
+                            );
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                                for c in conflicts.iter().take(12) {
+                                    let name =
+                                        c.dest.file_name().unwrap_or_default().to_string_lossy();
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "• {name}  ({} · {})",
+                                            format_size(c.src_size, self.lang),
+                                            format_modified(c.src_modified, self.lang),
+                                        ))
+                                        .size(12.0)
+                                        .color(self.theme.text_primary),
+                                    );
                                 }
+                            });
+                        }
+
+                        ui.add_space(20.0);
+                        let acc = self.theme.accent;
+                        let acc_luma =
+                            0.299 * acc.r() as f32 + 0.587 * acc.g() as f32 + 0.114 * acc.b() as f32;
+                        let primary_txt = if acc_luma > 165.0 {
+                            Color32::from_rgb(0x14, 0x16, 0x1c)
+                        } else {
+                            Color32::WHITE
+                        };
+
+                        let mut chosen: Option<ConflictPolicy> = None;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let keep_btn = egui::Button::new(
+                                RichText::new("Keep both")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(primary_txt),
+                            )
+                            .fill(acc)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(96.0, 34.0));
+                            if ui.add(keep_btn).clicked() {
+                                chosen = Some(ConflictPolicy::KeepBoth);
                             }
-                            if ui.button(self.lang.cancel()).clicked()
+
+                            let overwrite_btn = egui::Button::new(
+                                RichText::new("Overwrite")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(self.theme.text_primary),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, self.theme.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(92.0, 34.0));
+                            if ui.add(overwrite_btn).clicked() {
+                                chosen = Some(ConflictPolicy::Overwrite);
+                            }
+
+                            let newer_btn = egui::Button::new(
+                                RichText::new("If newer")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(self.theme.text_primary),
+                            )
+                            .frame(false)
+                            .min_size(Vec2::new(66.0, 34.0));
+                            if ui.add(newer_btn).clicked() {
+                                chosen = Some(ConflictPolicy::OverwriteIfNewer);
+                            }
+
+                            let skip_btn = egui::Button::new(
+                                RichText::new("Skip")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(self.theme.text_primary),
+                            )
+                            .frame(false)
+                            .min_size(Vec2::new(48.0, 34.0));
+                            if ui.add(skip_btn).clicked() {
+                                chosen = Some(ConflictPolicy::Skip);
+                            }
+
+                            let cancel_btn = egui::Button::new(
+                                RichText::new(self.lang.cancel())
+                                    .size(13.0)
+                                    .color(self.theme.text_secondary),
+                            )
+                            .frame(false)
+                            .min_size(Vec2::new(58.0, 34.0));
+                            if ui.add(cancel_btn).clicked()
                                 || ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 keep_open = false;
                             }
                         });
+
+                        if let Some(pol) = chosen {
+                            self.worker.send(WorkerCommand::PasteWithPolicy {
+                                sources: sources.clone(),
+                                target_dir: target_dir.clone(),
+                                is_move: *is_move,
+                                policy: pol,
+                            });
+                            keep_open = false;
+                        }
                     });
             }
             ModalDialog::NewShortcut { target, name } => {
@@ -2179,119 +2471,108 @@ impl ExplorerApp {
                     });
             }
             ModalDialog::Settings => {
-                let mut open_rules = false;
-                egui::Window::new("Endfex Settings (Ctrl+,)")
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                    .show(ctx, |ui| {
-                        ui.set_min_width(430.0);
-                        ui.label(RichText::new("Appearance").strong());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Theme:");
-                            for preset in [
-                                ThemePreset::Dark,
-                                ThemePreset::Light,
-                                ThemePreset::Nord,
-                                ThemePreset::Dracula,
-                                ThemePreset::Catppuccin,
-                            ] {
-                                let selected = self.config.resolved_theme_preset() == preset;
-                                if ui.selectable_label(selected, preset.label()).clicked() {
-                                    self.config.theme_preset = preset;
-                                    self.config.dark_mode =
-                                        preset.mode() == crate::ui::theme::ThemeMode::Dark;
-                                    self.config.save();
-                                    self.theme = AppTheme::from_preset(preset, self.config.accent);
-                                    self.theme.apply(ctx);
-                                }
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Accent:");
-                            for acc in [
-                                AccentColor::Blue,
-                                AccentColor::Teal,
-                                AccentColor::Lavender,
-                                AccentColor::Peach,
-                                AccentColor::Pink,
-                            ] {
-                                if ui.selectable_label(self.config.accent == acc, acc.name()).clicked()
-                                {
-                                    self.config.accent = acc;
-                                    self.config.save();
-                                    self.theme = AppTheme::from_preset(
-                                        self.config.resolved_theme_preset(),
-                                        acc,
-                                    );
-                                    self.theme.apply(ctx);
-                                }
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Language:");
-                            if ui.button(self.lang.code()).clicked() {
-                                self.toggle_language();
-                            }
-                            ui.separator();
-                            ui.label("Density:");
-                            if ui
-                                .button(self.lang.density_label(self.config.compact_density))
-                                .clicked()
-                            {
+                let (open, act) = show_settings_modal(
+                    ctx,
+                    &self.theme,
+                    self.lang,
+                    &self.config,
+                    self.is_admin,
+                    self.explorer_ctx_registered,
+                    &mut self.settings_tab,
+                    &mut self.settings_search,
+                );
+                if !open {
+                    keep_open = false;
+                    self.settings_search.clear();
+                }
+                if let Some(act) = act {
+                    match act {
+                        SettingsAction::SetThemePreset(preset) => {
+                            self.config.theme_preset = preset;
+                            self.config.dark_mode =
+                                preset.mode() == crate::ui::theme::ThemeMode::Dark;
+                            self.config.save();
+                            self.apply_current_theme(ctx);
+                        }
+                        SettingsAction::SetAccent(acc) => {
+                            self.config.accent = acc;
+                            self.config.custom_accent = None;
+                            self.config.save();
+                            self.apply_current_theme(ctx);
+                        }
+                        SettingsAction::SetCustomAccent(rgb) => {
+                            self.config.custom_accent = Some(rgb);
+                            self.config.save();
+                            self.apply_current_theme(ctx);
+                        }
+                        SettingsAction::SetLanguage(new_lang) => {
+                            self.set_language(ctx, new_lang);
+                        }
+                        SettingsAction::SetCompactDensity(compact) => {
+                            if self.config.compact_density != compact {
                                 self.toggle_density();
                             }
-                        });
-
-                        ui.separator();
-                        ui.label(RichText::new("Browsing & Productivity").strong());
-                        let mut show_hidden = self.config.show_hidden;
-                        if ui.checkbox(&mut show_hidden, self.lang.hidden_label()).changed() {
-                            self.toggle_hidden_files();
                         }
-                        if ui
-                            .checkbox(&mut self.config.show_preview, self.lang.show_details())
-                            .changed()
-                        {
+                        SettingsAction::SetDefaultView(vm) => {
+                            self.config.view_mode = vm;
                             self.config.save();
                         }
-                        if ui
-                            .checkbox(&mut self.config.vim_mode, "Vim navigation (j / k / h / l)")
-                            .changed()
-                        {
+                        SettingsAction::SetShowHidden(show) => {
+                            if self.config.show_hidden != show {
+                                self.toggle_hidden_files();
+                            }
+                        }
+                        SettingsAction::SetShowPreview(show) => {
+                            self.config.show_preview = show;
                             self.config.save();
                         }
-                        ui.horizontal(|ui| {
-                            let auto_sort_lbl = self
-                                .lang
-                                .auto_sort_downloads_label(self.config.auto_sort_downloads);
-                            if ui
-                                .checkbox(&mut self.config.auto_sort_downloads, auto_sort_lbl)
-                                .changed()
-                            {
-                                self.config.save();
-                                self.downloads_sorter
-                                    .set_enabled(self.config.auto_sort_downloads);
+                        SettingsAction::SetDownloadsGroupByDate(group) => {
+                            self.config.downloads_group_by_date = group;
+                            self.config.save();
+                            let dl = dirs::download_dir();
+                            for tab in &mut self.tabs {
+                                if dl.as_deref() == Some(tab.current_path.as_path()) {
+                                    tab.group_by_date = group;
+                                }
                             }
-                            if ui.button(self.lang.download_rules_menu()).clicked() {
-                                open_rules = true;
+                        }
+                        SettingsAction::SetVimMode(vim) => {
+                            self.config.vim_mode = vim;
+                            self.config.save();
+                        }
+                        SettingsAction::SetConflictMode(mode) => {
+                            self.config.conflict_mode = mode;
+                            self.config.save();
+                        }
+                        SettingsAction::SetAutoSortDownloads(enabled) => {
+                            self.config.auto_sort_downloads = enabled;
+                            self.config.save();
+                            self.downloads_sorter.set_enabled(enabled);
+                        }
+                        SettingsAction::SortDownloadsNow => {
+                            if let Some(dl_dir) = self.downloads_sorter.downloads_dir().cloned() {
+                                let moved = sort_directory_now(
+                                    &dl_dir,
+                                    self.lang,
+                                    &self.config.download_custom_rules,
+                                );
+                                self.set_toast(self.lang.downloads_sorted_count_toast(moved.len()));
+                                self.invalidate_thumbnails_in(&dl_dir);
+                                self.refresh_tabs_at(&dl_dir);
                             }
-                        });
-
-                        ui.separator();
-                        ui.label(RichText::new("Windows Integration").strong());
-                        let mut ctx_reg = self.explorer_ctx_registered;
-                        if ui
-                            .checkbox(
-                                &mut ctx_reg,
-                                "Add \"Open with Endfex\" to Windows Explorer folder menu",
-                            )
-                            .changed()
-                        {
-                            match set_explorer_context_registered(ctx_reg) {
+                        }
+                        SettingsAction::OpenDownloadRules => {
+                            self.modal = Some(ModalDialog::DownloadRules {
+                                ext_input: String::new(),
+                                folder_input: String::new(),
+                            });
+                            return;
+                        }
+                        SettingsAction::SetExplorerContextMenu(enable) => {
+                            match set_explorer_context_registered(enable) {
                                 Ok(()) => {
-                                    self.explorer_ctx_registered = ctx_reg;
-                                    self.set_toast(if ctx_reg {
+                                    self.explorer_ctx_registered = enable;
+                                    self.set_toast(if enable {
                                         "Added \"Open with Endfex\" to Explorer menu"
                                     } else {
                                         "Removed \"Open with Endfex\" from Explorer menu"
@@ -2300,22 +2581,32 @@ impl ExplorerApp {
                                 Err(e) => self.set_toast(format!("{e}")),
                             }
                         }
-
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("Close").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                            {
-                                keep_open = false;
+                        SettingsAction::RestartAsAdmin => {
+                            self.restart_as_admin(ctx);
+                        }
+                        SettingsAction::RebuildUsnIndex => {
+                            match spawn_elevated_index_rebuild() {
+                                Ok(()) => {
+                                    self.set_toast("Building NTFS USN index in background...")
+                                }
+                                Err(e) => self.set_toast(format!("{e}")),
                             }
-                        });
-                    });
-                if open_rules {
-                    self.modal = Some(ModalDialog::DownloadRules {
-                        ext_input: String::new(),
-                        folder_input: String::new(),
-                    });
-                    return;
+                        }
+                        SettingsAction::ClearThumbCache => {
+                            let n = clear_disk_thumb_cache();
+                            self.thumb_textures.clear();
+                            self.thumb_requested.clear();
+                            self.thumb_order.clear();
+                            self.set_toast(format!("Cleared {n} cached thumbnail(s)"));
+                        }
+                        SettingsAction::ResetDefaults => {
+                            self.config = AppConfig::default();
+                            self.config.save();
+                            self.apply_current_theme(ctx);
+                            self.lang = self.config.resolved_lang();
+                            self.set_toast("Settings reset to defaults");
+                        }
+                    }
                 }
             }
             ModalDialog::Checksums {
@@ -2619,6 +2910,7 @@ impl ExplorerApp {
                             ("open_terminal", self.lang.open_in_terminal().to_owned()),
                             ("toggle_lang", format!("Switch Language ({})", self.lang.code())),
                             ("open_settings", "Settings (Ctrl+,)".to_owned()),
+                            ("restart_admin", "Restart as Administrator (Auto-Admin)".to_owned()),
                             ("go_home", "Go to Home".to_owned()),
                         ];
                         let filtered: Vec<(&'static str, String)> = all_commands
@@ -2690,11 +2982,12 @@ impl ExplorerApp {
                                     let p = self.pane().current_path.clone();
                                     self.open_in_terminal(&p);
                                 }
-                                "toggle_lang" => self.toggle_language(),
+                                "toggle_lang" => self.toggle_language(ctx),
                                 "open_settings" => {
                                     self.modal = Some(ModalDialog::Settings);
                                     return;
                                 }
+                                "restart_admin" => self.restart_as_admin(ctx),
                                 "go_home" => {
                                     let p = self.default_home_path();
                                     self.navigate_to(p, true);
@@ -3128,7 +3421,15 @@ impl ExplorerApp {
                                             &refresh_dir,
                                             file_only,
                                         );
-                                        if let Err(e) = fs::write(&target, "") {
+                                        let res = match fs::write(&target, "") {
+                                            Err(e)
+                                                if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                                            {
+                                                run_elevated_write_file(&target, b"")
+                                            }
+                                            other => other,
+                                        };
+                                        if let Err(e) = res {
                                             self.set_toast(format!("{e}"));
                                         } else {
                                             let created_name = target
@@ -3192,9 +3493,13 @@ impl ExplorerApp {
                 if tab.sort.column == col {
                     tab.sort.ascending = !tab.sort.ascending;
                 } else {
+                    let default_asc = matches!(
+                        col,
+                        crate::fs_ops::SortColumn::Name | crate::fs_ops::SortColumn::Kind
+                    );
                     tab.sort = SortState {
                         column: col,
-                        ascending: true,
+                        ascending: default_asc,
                     };
                 }
                 let s = tab.sort;
@@ -3205,30 +3510,15 @@ impl ExplorerApp {
                 self.config.save();
             }
             FileViewAction::ContextCopy(paths) => {
-                self.set_toast(self.lang.copied_toast(&format!("{} item", paths.len())));
-                self.clipboard = Some(ClipboardState {
-                    paths,
-                    is_move: false,
-                });
+                let toast = self.lang.copied_toast(&format!("{} item", paths.len()));
+                self.set_clipboard(paths, false, toast);
             }
             FileViewAction::ContextCut(paths) => {
-                self.set_toast(self.lang.cut_toast(&format!("{} item", paths.len())));
-                self.clipboard = Some(ClipboardState {
-                    paths,
-                    is_move: true,
-                });
+                let toast = self.lang.cut_toast(&format!("{} item", paths.len()));
+                self.set_clipboard(paths, true, toast);
             }
             FileViewAction::ContextPaste => {
-                if let Some(cb) = self.clipboard.clone() {
-                    self.worker.send(WorkerCommand::Paste {
-                        sources: cb.paths,
-                        target_dir: self.pane().current_path.clone(),
-                        is_move: cb.is_move,
-                    });
-                    if cb.is_move {
-                        self.clipboard = None;
-                    }
-                }
+                self.paste_from_clipboard();
             }
             FileViewAction::ContextRename(p, name) => {
                 if matches!(self.config.view_mode, ViewMode::List | ViewMode::Grid) {
@@ -3302,21 +3592,7 @@ impl ExplorerApp {
                 });
             }
             FileViewAction::ContextNewFromTemplate(idx) => {
-                if let Some(tmpl) = self.new_templates.get(idx).cloned() {
-                    let dir = self.pane().current_path.clone();
-                    match create_from_template(&dir, &tmpl, self.lang) {
-                        Ok(dest) => {
-                            let created_name = dest
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| tmpl.label.clone());
-                            self.set_toast(self.lang.created_toast(&created_name));
-                            let id = self.pane().id;
-                            self.request_scan_by_id(id);
-                        }
-                        Err(e) => self.set_toast(format!("{e}")),
-                    }
-                }
+                self.create_template_in_active_dir(idx);
             }
             FileViewAction::ContextNewCustomFile => {
                 self.modal = Some(ModalDialog::NewCustomFile {
@@ -3584,6 +3860,7 @@ impl eframe::App for ExplorerApp {
                         &mut tab.search_query,
                         &mut focus_search,
                         &mut self.internal_drag,
+                        self.is_admin,
                     );
                     (act, tab.id, tab.current_path.clone())
                 };
@@ -3658,7 +3935,7 @@ impl eframe::App for ExplorerApp {
             .show_separator_line(true)
             .show(ui, |ui| {
                 let has_sel = !self.pane().selected_indices.is_empty();
-                let has_cb = self.clipboard.is_some();
+                let has_cb = self.clipboard.is_some() || has_clipboard_files();
                 let sort = self.pane().sort;
                 let group_by_date = self.pane().group_by_date;
                 let type_filter = self.pane().type_filter;
@@ -3697,22 +3974,7 @@ impl eframe::App for ExplorerApp {
                             });
                         }
                         CommandBarAction::NewFromTemplate(idx) => {
-                            if let Some(tmpl) = self.new_templates.get(idx).cloned() {
-                                let dir = self.pane().current_path.clone();
-                                match create_from_template(&dir, &tmpl, self.lang) {
-                                    Ok(dest) => {
-                                        let created_name = dest
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_else(|| tmpl.label.clone());
-                                        self.pending_inline_rename = Some(dest);
-                                        self.set_toast(self.lang.created_toast(&created_name));
-                                        let id = self.pane().id;
-                                        self.request_scan_by_id(id);
-                                    }
-                                    Err(e) => self.set_toast(format!("{e}")),
-                                }
-                            }
+                            self.create_template_in_active_dir(idx);
                         }
                         CommandBarAction::NewCustomFile => {
                             self.modal = Some(ModalDialog::NewCustomFile {
@@ -3722,28 +3984,19 @@ impl eframe::App for ExplorerApp {
                         CommandBarAction::Cut => {
                             let paths = self.selected_paths_in_active_pane();
                             if !paths.is_empty() {
-                                self.set_toast(self.lang.cut_toast(&format!("{} item", paths.len())));
-                                self.clipboard = Some(ClipboardState { paths, is_move: true });
+                                let toast = self.lang.cut_toast(&format!("{} item", paths.len()));
+                                self.set_clipboard(paths, true, toast);
                             }
                         }
                         CommandBarAction::Copy => {
                             let paths = self.selected_paths_in_active_pane();
                             if !paths.is_empty() {
-                                self.set_toast(self.lang.copied_toast(&format!("{} item", paths.len())));
-                                self.clipboard = Some(ClipboardState { paths, is_move: false });
+                                let toast = self.lang.copied_toast(&format!("{} item", paths.len()));
+                                self.set_clipboard(paths, false, toast);
                             }
                         }
                         CommandBarAction::Paste => {
-                            if let Some(cb) = self.clipboard.clone() {
-                                self.worker.send(WorkerCommand::Paste {
-                                    sources: cb.paths,
-                                    target_dir: self.pane().current_path.clone(),
-                                    is_move: cb.is_move,
-                                });
-                                if cb.is_move {
-                                    self.clipboard = None;
-                                }
-                            }
+                            self.paste_from_clipboard();
                         }
                         CommandBarAction::Rename => {
                             let paths = self.selected_paths_in_active_pane();
@@ -3870,6 +4123,9 @@ impl eframe::App for ExplorerApp {
                         }
                         CommandBarAction::OpenSettings => {
                             self.modal = Some(ModalDialog::Settings);
+                        }
+                        CommandBarAction::RestartAsAdmin => {
+                            self.restart_as_admin(&ctx);
                         }
                         CommandBarAction::MinimizeToTray => {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -4198,7 +4454,7 @@ impl eframe::App for ExplorerApp {
             .fill(self.theme.bg_app)
             .inner_margin(Margin::symmetric(10, 8));
         egui::CentralPanel::default().frame(center_frame).show(ui, |ui| {
-            let has_cb = self.clipboard.is_some();
+            let has_cb = self.clipboard.is_some() || has_clipboard_files();
             let view_mode = self.config.view_mode;
             let density = self.config.resolved_density();
 

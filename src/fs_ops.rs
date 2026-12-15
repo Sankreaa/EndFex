@@ -1,5 +1,5 @@
 use crate::i18n::Lang;
-use chrono::{DateTime, Datelike, Local};
+use chrono::{DateTime, Datelike, Local, Timelike};
 use md5::Md5;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -34,25 +34,67 @@ impl FileKind {
     /// Human-readable localized label.
     pub fn label(self, lang: Lang) -> &'static str {
         match (self, lang) {
+            (Self::Folder, Lang::Ja) => "フォルダー",
+            (Self::Folder, Lang::Ko) => "폴더",
+            (Self::Folder, Lang::Zh) => "文件夹",
+            (Self::Folder, Lang::Es) => "Carpeta",
+            (Self::Folder, Lang::Fr) => "Dossier",
+            (Self::Folder, Lang::De) => "Ordner",
             (Self::Folder, _) => "Folder",
             (Self::Pdf, _) => "PDF",
             (Self::Spreadsheet, _) => "Spreadsheet",
-            (Self::Text, Lang::En) => "Text",
             (Self::Text, Lang::Id) => "Teks",
-            (Self::Image, Lang::En) => "Image",
+            (Self::Text, Lang::Ja) => "テキスト",
+            (Self::Text, Lang::Ko) => "텍스트",
+            (Self::Text, Lang::Zh) => "文本",
+            (Self::Text, Lang::Es) => "Texto",
+            (Self::Text, Lang::Fr) => "Texte",
+            (Self::Text, Lang::De) => "Text",
+            (Self::Text, _) => "Text",
             (Self::Image, Lang::Id) => "Gambar",
-            (Self::Presentation, Lang::En) => "Presentation",
+            (Self::Image, Lang::Ja) => "画像",
+            (Self::Image, Lang::Ko) => "이미지",
+            (Self::Image, Lang::Zh) => "图像",
+            (Self::Image, Lang::Es) => "Imagen",
+            (Self::Image, Lang::Fr) => "Image",
+            (Self::Image, Lang::De) => "Bild",
+            (Self::Image, _) => "Image",
             (Self::Presentation, Lang::Id) => "Presentasi",
-            (Self::Archive, Lang::En) => "Archive",
+            (Self::Presentation, _) => "Presentation",
             (Self::Archive, Lang::Id) => "Arsip",
+            (Self::Archive, Lang::Ja) => "アーカイブ",
+            (Self::Archive, Lang::Ko) => "압축 파일",
+            (Self::Archive, Lang::Zh) => "压缩包",
+            (Self::Archive, Lang::Es) => "Archivo",
+            (Self::Archive, Lang::Fr) => "Archive",
+            (Self::Archive, Lang::De) => "Archiv",
+            (Self::Archive, _) => "Archive",
             (Self::Audio, _) => "Audio",
             (Self::Video, _) => "Video",
-            (Self::Document, Lang::En) => "Document",
             (Self::Document, Lang::Id) => "Dokumen",
-            (Self::App, Lang::En) => "Application",
+            (Self::Document, Lang::Ja) => "ドキュメント",
+            (Self::Document, Lang::Ko) => "문서",
+            (Self::Document, Lang::Zh) => "文档",
+            (Self::Document, Lang::Es) => "Documento",
+            (Self::Document, Lang::Fr) => "Document",
+            (Self::Document, Lang::De) => "Dokument",
+            (Self::Document, _) => "Document",
             (Self::App, Lang::Id) => "Aplikasi",
-            (Self::Other, Lang::En) => "File",
+            (Self::App, Lang::Ja) => "アプリ",
+            (Self::App, Lang::Ko) => "앱",
+            (Self::App, Lang::Zh) => "应用",
+            (Self::App, Lang::Es) => "Aplicación",
+            (Self::App, Lang::Fr) => "Application",
+            (Self::App, Lang::De) => "Anwendung",
+            (Self::App, _) => "Application",
             (Self::Other, Lang::Id) => "Berkas",
+            (Self::Other, Lang::Ja) => "ファイル",
+            (Self::Other, Lang::Ko) => "파일",
+            (Self::Other, Lang::Zh) => "文件",
+            (Self::Other, Lang::Es) => "Archivo",
+            (Self::Other, Lang::Fr) => "Fichier",
+            (Self::Other, Lang::De) => "Datei",
+            (Self::Other, _) => "File",
         }
     }
 
@@ -179,21 +221,28 @@ pub fn format_modified(time: Option<SystemTime>, lang: Lang) -> String {
         (2, _) => "Feb",
         (3, _) => "Mar",
         (4, _) => "Apr",
-        (5, Lang::En) => "May",
         (5, Lang::Id) => "Mei",
+        (5, _) => "May",
         (6, _) => "Jun",
         (7, _) => "Jul",
-        (8, Lang::En) => "Aug",
         (8, Lang::Id) => "Agu",
+        (8, _) => "Aug",
         (9, _) => "Sep",
-        (10, Lang::En) => "Oct",
         (10, Lang::Id) => "Okt",
+        (10, _) => "Oct",
         (11, _) => "Nov",
-        (12, Lang::En) => "Dec",
         (12, Lang::Id) => "Des",
+        (12, _) => "Dec",
         _ => "",
     };
-    format!("{} {} {}", dt.day(), month, dt.year())
+    format!(
+        "{} {} {} {:02}:{:02}",
+        dt.day(),
+        month,
+        dt.year(),
+        dt.hour(),
+        dt.minute()
+    )
 }
 
 /// Formats byte sizes with localized decimal separator (`2.4 MB` vs `2,4 MB`).
@@ -215,7 +264,7 @@ pub fn format_size(bytes: u64, lang: Lang) -> String {
     } else {
         return format!("{bytes} B");
     };
-    if lang == Lang::Id {
+    if matches!(lang, Lang::Id | Lang::Es | Lang::Fr | Lang::De) {
         raw.replace('.', ",")
     } else {
         raw
@@ -504,16 +553,8 @@ pub fn cleanup_bucket_for_path(path: &Path, lang: Lang) -> Option<&'static str> 
     }
     let kind = classify_path(path, false);
     let bucket = match (kind, lang) {
-        (FileKind::Image, Lang::En) => "Images",
         (FileKind::Image, Lang::Id) => "Gambar",
-        (
-            FileKind::Pdf
-            | FileKind::Document
-            | FileKind::Spreadsheet
-            | FileKind::Presentation
-            | FileKind::Text,
-            Lang::En,
-        ) => "Documents",
+        (FileKind::Image, _) => "Images",
         (
             FileKind::Pdf
             | FileKind::Document
@@ -522,13 +563,21 @@ pub fn cleanup_bucket_for_path(path: &Path, lang: Lang) -> Option<&'static str> 
             | FileKind::Text,
             Lang::Id,
         ) => "Dokumen",
-        (FileKind::Archive, Lang::En) => "Archives",
+        (
+            FileKind::Pdf
+            | FileKind::Document
+            | FileKind::Spreadsheet
+            | FileKind::Presentation
+            | FileKind::Text,
+            _,
+        ) => "Documents",
         (FileKind::Archive, Lang::Id) => "Arsip",
+        (FileKind::Archive, _) => "Archives",
         (FileKind::Audio | FileKind::Video, _) => "Media",
-        (FileKind::App, Lang::En) => "Installers",
         (FileKind::App, Lang::Id) => "Aplikasi",
-        (FileKind::Other | FileKind::Folder, Lang::En) => "Others",
+        (FileKind::App, _) => "Installers",
         (FileKind::Other | FileKind::Folder, Lang::Id) => "Lainnya",
+        (FileKind::Other | FileKind::Folder, _) => "Others",
     };
     Some(bucket)
 }
@@ -1034,18 +1083,54 @@ pub enum DateGroup {
 impl DateGroup {
     pub fn label(self, lang: Lang) -> &'static str {
         match (self, lang) {
-            (Self::Today, Lang::En) => "Today",
             (Self::Today, Lang::Id) => "Hari ini",
-            (Self::Yesterday, Lang::En) => "Yesterday",
+            (Self::Today, Lang::Ja) => "今日",
+            (Self::Today, Lang::Ko) => "오늘",
+            (Self::Today, Lang::Zh) => "今天",
+            (Self::Today, Lang::Es) => "Hoy",
+            (Self::Today, Lang::Fr) => "Aujourd'hui",
+            (Self::Today, Lang::De) => "Heute",
+            (Self::Today, _) => "Today",
             (Self::Yesterday, Lang::Id) => "Kemarin",
-            (Self::EarlierThisWeek, Lang::En) => "Earlier this week",
+            (Self::Yesterday, Lang::Ja) => "昨日",
+            (Self::Yesterday, Lang::Ko) => "어제",
+            (Self::Yesterday, Lang::Zh) => "昨天",
+            (Self::Yesterday, Lang::Es) => "Ayer",
+            (Self::Yesterday, Lang::Fr) => "Hier",
+            (Self::Yesterday, Lang::De) => "Gestern",
+            (Self::Yesterday, _) => "Yesterday",
             (Self::EarlierThisWeek, Lang::Id) => "Awal minggu ini",
-            (Self::EarlierThisMonth, Lang::En) => "Earlier this month",
+            (Self::EarlierThisWeek, Lang::Ja) => "今週",
+            (Self::EarlierThisWeek, Lang::Ko) => "이번 주",
+            (Self::EarlierThisWeek, Lang::Zh) => "本周早些时候",
+            (Self::EarlierThisWeek, Lang::Es) => "Esta semana",
+            (Self::EarlierThisWeek, Lang::Fr) => "Cette semaine",
+            (Self::EarlierThisWeek, Lang::De) => "Diese Woche",
+            (Self::EarlierThisWeek, _) => "Earlier this week",
             (Self::EarlierThisMonth, Lang::Id) => "Awal bulan ini",
-            (Self::LastMonth, Lang::En) => "Last month",
+            (Self::EarlierThisMonth, Lang::Ja) => "今月",
+            (Self::EarlierThisMonth, Lang::Ko) => "이번 달",
+            (Self::EarlierThisMonth, Lang::Zh) => "本月早些时候",
+            (Self::EarlierThisMonth, Lang::Es) => "Este mes",
+            (Self::EarlierThisMonth, Lang::Fr) => "Ce mois-ci",
+            (Self::EarlierThisMonth, Lang::De) => "Diesen Monat",
+            (Self::EarlierThisMonth, _) => "Earlier this month",
             (Self::LastMonth, Lang::Id) => "Bulan lalu",
-            (Self::Older, Lang::En) => "A long time ago",
+            (Self::LastMonth, Lang::Ja) => "先月",
+            (Self::LastMonth, Lang::Ko) => "지난달",
+            (Self::LastMonth, Lang::Zh) => "上个月",
+            (Self::LastMonth, Lang::Es) => "El mes pasado",
+            (Self::LastMonth, Lang::Fr) => "Le mois dernier",
+            (Self::LastMonth, Lang::De) => "Letzten Monat",
+            (Self::LastMonth, _) => "Last month",
             (Self::Older, Lang::Id) => "Lebih lama",
+            (Self::Older, Lang::Ja) => "それ以前",
+            (Self::Older, Lang::Ko) => "이전",
+            (Self::Older, Lang::Zh) => "更早",
+            (Self::Older, Lang::Es) => "Hace tiempo",
+            (Self::Older, Lang::Fr) => "Plus ancien",
+            (Self::Older, Lang::De) => "Älter",
+            (Self::Older, _) => "A long time ago",
         }
     }
 }
@@ -1307,11 +1392,14 @@ pub fn format_entry_size(
     lang: Lang,
 ) -> String {
     match (is_dir, item_count, lang) {
-        (true, Some(1000), Lang::En) => "999+ items".to_owned(),
         (true, Some(1000), Lang::Id) => "999+ item".to_owned(),
+        (true, Some(1000), _) => "999+ items".to_owned(),
         (true, Some(1), Lang::En) => "1 item".to_owned(),
         (true, Some(n), Lang::En) => format!("{n} items"),
-        (true, Some(n), Lang::Id) => format!("{n} item"),
+        (true, Some(n), Lang::Ja) => format!("{n} 項目"),
+        (true, Some(n), Lang::Ko) => format!("{n}개"),
+        (true, Some(n), Lang::Zh) => format!("{n} 项"),
+        (true, Some(n), _) => format!("{n} item"),
         (true, None, _) => "-".to_owned(),
         (false, _, _) => format_size(size_bytes, lang),
     }
@@ -1619,13 +1707,13 @@ mod tests {
     fn formats_localized_month_names() {
         let dt = Local.with_ymd_and_hms(2026, 12, 14, 10, 0, 0).unwrap();
         let st: SystemTime = dt.into();
-        assert_eq!(format_modified(Some(st), Lang::Id), "14 Des 2026");
-        assert_eq!(format_modified(Some(st), Lang::En), "14 Dec 2026");
+        assert_eq!(format_modified(Some(st), Lang::Id), "14 Des 2026 10:00");
+        assert_eq!(format_modified(Some(st), Lang::En), "14 Dec 2026 10:00");
 
         let dt_aug = Local.with_ymd_and_hms(2026, 8, 5, 10, 0, 0).unwrap();
         let st_aug: SystemTime = dt_aug.into();
-        assert_eq!(format_modified(Some(st_aug), Lang::Id), "5 Agu 2026");
-        assert_eq!(format_modified(Some(st_aug), Lang::En), "5 Aug 2026");
+        assert_eq!(format_modified(Some(st_aug), Lang::Id), "5 Agu 2026 10:00");
+        assert_eq!(format_modified(Some(st_aug), Lang::En), "5 Aug 2026 10:00");
     }
 
     #[test]

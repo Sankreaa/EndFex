@@ -2,7 +2,7 @@
 
 # ⚡ Endfex
 
-**A blazingly light (~5.1 MB), zero-telemetry, power-user File Explorer for Windows — written in pure Rust (`eframe` / `egui`).**
+**A blazingly light (~5.3 MB), zero-telemetry, power-user File Explorer for Windows — written in pure Rust (`eframe` / `egui`).**
 
 [![CI](https://github.com/Sankreaa/EndFex/actions/workflows/ci.yml/badge.svg)](https://github.com/Sankreaa/EndFex/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -17,11 +17,11 @@
 
 ## ✨ Why Endfex?
 
-Windows File Explorer is heavy, inconsistent across views, and often stalls on huge directories. **Endfex** brings modern workflows, developer utilities, and automated file organization into a **single ~5.1 MB native `.exe`** with zero background telemetry and low RAM/CPU/GPU footprint.
+Windows File Explorer is heavy, inconsistent across views, and often stalls on huge directories. **Endfex** brings modern workflows, developer utilities, and automated file organization into a **single ~5.3 MB native `.exe`** with zero background telemetry and low RAM/CPU/GPU footprint.
 
 | | Windows File Explorer | **Endfex** |
 | :--- | :--- | :--- |
-| **Binary & Footprint** | Heavy OS shell host | **~5.1 MB single `.exe`**, LTO + `opt-level = "z"`, idle-friendly rendering |
+| **Binary & Footprint** | Heavy OS shell host | **~5.3 MB single `.exe`**, LTO + `opt-level = "z"`, idle-friendly rendering |
 | **Tabs & Dual Pane** | Basic tabs, no split pane | **Draggable tabs**, `Ctrl+Shift+T` reopen closed tab, **Split View (`Ctrl+Shift+S`)** |
 | **View Modes** | List & Icons | **List, Grid (2D arrow nav), Tree, Miller Columns & Treemap** |
 | **Search & Duplicates** | Slow OS indexers | **Fuzzy + Operator Search**, content scan & **BLAKE3 Duplicate Finder** |
@@ -57,11 +57,12 @@ Windows File Explorer is heavy, inconsistent across views, and often stalls on h
 
 ## 🎨 Themes, Customization & Windows Integration
 
-Press **`Ctrl+,`** (or open **Settings** from `Ctrl+K` / `•••` menu) to customize everything in one dialog:
+Press **`Ctrl+,`** (or open **Settings** from `Ctrl+K` / `•••` menu) to open the searchable two-column Settings modal (`General`, `Appearance`, `Behavior`, `Downloads`, and `System & Tools`):
 - **5 Built-in Theme Presets:** `Dark`, `Light`, `Nord`, `Dracula`, and `Catppuccin`
-- **5 Accent Colors:** `Blue`, `Teal`, `Lavender`, `Peach`, and `Pink`
-- **Bilingual UI (`EN` / `ID`)**, **Density (`Comfortable` / `Compact`)**, **Show Hidden**, **Details Panel**, **Vim Mode (`j/k/h/l`)**, and **Auto-Sort Downloads Rules**
-- **Optional Windows Explorer Integration:** One-click toggle to register or remove **`Open with Endfex`** in Windows Explorer folder & background context menus (`HKCU\Software\Classes` — **no Administrator rights required**)
+- **Accent Colors & Custom Picker:** `Blue`, `Teal`, `Lavender`, `Peach`, `Pink`, plus a full custom sRGB accent color picker
+- **Multilingual UI (8 Languages):** `EN`, `ID`, `JP`, `KR`, `CN`, `ES`, `FR`, and `DE` (auto-detects OS locale with in-app switcher)
+- **Workspace & Behavior Controls:** Density (`Comfortable` / `Compact`), default view mode, `Show Hidden`, `Details Panel`, `Vim Mode (j/k/h/l)`, paste conflict handling (`Always Ask` / `Auto Keep Both` / `Auto Overwrite`), Downloads date grouping (`Today / Older`), and **Auto-Sort Downloads Rules**
+- **Optional Windows Explorer Integration & Maintenance:** Toggle **`Open with Endfex`** in Windows Explorer folder & background context menus (`HKCU\Software\Classes` — **no Administrator rights required**), **Restart as Admin**, rebuild the NTFS USN index, clear thumbnail cache, or reset all settings to default
 
 ---
 
@@ -114,7 +115,7 @@ src/
 ├── tray.rs               # Windows System Tray integration
 ├── watcher.rs            # Filesystem directory change watcher
 ├── i18n.rs               # English & Indonesian localization
-└── ui/                   # eframe/egui components (commandbar, file_view, sidebar, preview, theme, etc.)
+└── ui/                   # eframe/egui components (commandbar, file_view, settings_modal, sidebar, preview, theme, etc.)
 ```
 
 ---
@@ -127,7 +128,7 @@ Requires **[Rust](https://www.rust-lang.org/tools/install)** (Edition 2024) on W
 # Run unit tests
 cargo test
 
-# Build optimized release binary (target/release/endfex.exe, ~5.1 MB)
+# Build optimized release binary (target/release/endfex.exe, ~5.3 MB)
 cargo build --release
 ```
 

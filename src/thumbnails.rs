@@ -81,6 +81,26 @@ pub fn load_thumbnail_rgba(path: &Path, target_px: u32) -> Option<(usize, usize,
     None
 }
 
+fn thumb_cache_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|d| d.join("endfex").join("thumbs"))
+}
+
+pub fn clear_disk_thumb_cache() -> usize {
+    let Some(dir) = thumb_cache_dir() else {
+        return 0;
+    };
+    let Ok(read) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in read.flatten() {
+        if fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn thumb_cache_file(path: &Path, target_px: u32) -> Option<PathBuf> {
     let meta = fs::metadata(path).ok()?;
     let mtime = meta
@@ -91,7 +111,7 @@ fn thumb_cache_file(path: &Path, target_px: u32) -> Option<PathBuf> {
         .unwrap_or(0);
     let key = format!("{}|{}|{}|{}", path.to_string_lossy(), meta.len(), mtime, target_px);
     let hash = blake3::hash(key.as_bytes()).to_hex().to_string();
-    dirs::cache_dir().map(|d| d.join("endfex").join("thumbs").join(format!("{hash}.bin")))
+    thumb_cache_dir().map(|d| d.join(format!("{hash}.bin")))
 }
 
 fn read_disk_thumb_cache(path: &Path, target_px: u32) -> Option<(usize, usize, Vec<u8>)> {

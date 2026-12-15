@@ -35,6 +35,7 @@ pub fn show_topbar(
     search_query: &mut String,
     focus_search: &mut bool,
     internal_drag: &mut Option<Vec<PathBuf>>,
+    is_admin: bool,
 ) -> Option<TopbarAction> {
     let mut action = None;
 
@@ -92,8 +93,9 @@ pub fn show_topbar(
         ui.add_space(4.0);
 
         let total_avail = ui.available_width();
+        let admin_w = if is_admin { 58.0 } else { 0.0 };
         let search_width = (total_avail * 0.25).clamp(180.0, 260.0);
-        let crumb_width = (total_avail - search_width - 12.0).max(160.0);
+        let crumb_width = (total_avail - search_width - admin_w - 12.0).max(160.0);
 
         // Breadcrumb / Path pill
         let crumb_frame = Frame::new()
@@ -242,6 +244,23 @@ pub fn show_topbar(
                 }
             });
         });
+
+        if is_admin {
+            Frame::new()
+                .fill(theme.danger.linear_multiply(0.18))
+                .stroke(Stroke::new(1.0, theme.danger.linear_multiply(0.55)))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(7, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("ADMIN")
+                            .size(10.5)
+                            .strong()
+                            .color(theme.danger),
+                    )
+                    .on_hover_text("Running elevated as Administrator");
+                });
+        }
     });
 
     action

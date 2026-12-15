@@ -381,6 +381,46 @@ fn lower_current_thread_priority() {
     }
 }
 
+fn resolve_transfer_dest(
+    src: &Path,
+    target_dir: &Path,
+    file_name: &str,
+    policy: Option<ConflictPolicy>,
+) -> Option<(PathBuf, bool)> {
+    match policy {
+        None => Some((unique_destination(target_dir, file_name), false)),
+        Some(pol) => {
+            let direct = target_dir.join(file_name);
+            let dst = if direct.exists() {
+                match pol {
+                    ConflictPolicy::Skip => return None,
+                    ConflictPolicy::KeepBoth => unique_destination(target_dir, file_name),
+                    ConflictPolicy::Overwrite => direct.clone(),
+                    ConflictPolicy::OverwriteIfNewer => {
+                        let sm = fs::metadata(src).and_then(|m| m.modified()).ok();
+                        let dm = fs::metadata(&direct).and_then(|m| m.modified()).ok();
+                        if sm > dm { direct.clone() } else { return None }
+                    }
+                }
+            } else {
+                direct
+            };
+            let overwrite = dst.exists()
+                && (pol == ConflictPolicy::Overwrite || dst == target_dir.join(file_name));
+            Some((dst, overwrite))
+        }
+    }
+}
+
+fn is_access_denied_text(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("access denied")
+        || m.contains("permission denied")
+        || m.contains("0x80270021")
+        || m.contains("0x80070005")
+        || m.contains("os error 5")
+}
+
 fn handle_paste_with_progress(
     sources: &[PathBuf],
     target_dir: &Path,
@@ -412,7 +452,7 @@ fn handle_paste_with_progress(
     let mut count = 0usize;
     let mut err_msg: Option<String> = None;
 
-    for src in sources {
+    for (idx, src) in sources.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             err_msg = Some("Transfer cancelled".to_owned());
             break;
@@ -428,65 +468,75 @@ fn handle_paste_with_progress(
         }
         ctx.request_repaint();
 
-        let dst = match policy {
-            None => unique_destination(target_dir, file_name),
-            Some(pol) => {
-                let direct = target_dir.join(file_name);
-                if direct.exists() {
-                    match pol {
-                        ConflictPolicy::Skip => continue,
-                        ConflictPolicy::KeepBoth => unique_destination(target_dir, file_name),
-                        ConflictPolicy::Overwrite => direct,
-                        ConflictPolicy::OverwriteIfNewer => {
-                            let sm = fs::metadata(src).and_then(|m| m.modified()).ok();
-                            let dm = fs::metadata(&direct).and_then(|m| m.modified()).ok();
-                            if sm > dm { direct } else { continue }
-                        }
-                    }
-                } else {
-                    direct
-                }
-            }
+        let Some((dst, overwrite)) = resolve_transfer_dest(src, target_dir, file_name, policy) else {
+            continue;
         };
 
-        if let Some(pol) = policy
-            && (dst.exists() && pol == ConflictPolicy::Overwrite
-                || (dst == target_dir.join(file_name) && dst.exists()))
-        {
-            if dst.is_dir() {
-                let _ = fs::remove_dir_all(&dst);
+        let mut res: std::io::Result<()> = Ok(());
+        if overwrite {
+            res = if dst.is_dir() {
+                fs::remove_dir_all(&dst)
             } else {
-                let _ = fs::remove_file(&dst);
-            }
+                fs::remove_file(&dst)
+            };
         }
 
-        let res = if is_move {
-            move_path(src, &dst)
-        } else {
-            let mut last_repaint = Instant::now();
-            let mut on_bytes = |n: u64| {
-                if let Ok(mut p) = progress.lock() {
-                    p.done_bytes = p.done_bytes.saturating_add(n);
-                }
-                if last_repaint.elapsed().as_millis() >= 60 {
-                    last_repaint = Instant::now();
-                    ctx.request_repaint();
-                }
+        if res.is_ok() {
+            res = if is_move {
+                move_path(src, &dst)
+            } else {
+                let mut last_repaint = Instant::now();
+                let mut on_bytes = |n: u64| {
+                    if let Ok(mut p) = progress.lock() {
+                        p.done_bytes = p.done_bytes.saturating_add(n);
+                    }
+                    if last_repaint.elapsed().as_millis() >= 60 {
+                        last_repaint = Instant::now();
+                        ctx.request_repaint();
+                    }
+                };
+                copy_recursive_with_progress(src, &dst, &mut on_bytes, &|| {
+                    cancel.load(Ordering::Relaxed)
+                })
             };
-            copy_recursive_with_progress(src, &dst, &mut on_bytes, &|| {
-                cancel.load(Ordering::Relaxed)
-            })
-        };
+        }
 
-        let res = match res {
-            Err(e)
-                if e.kind() == std::io::ErrorKind::PermissionDenied
-                    && !cancel.load(Ordering::Relaxed) =>
-            {
-                crate::ntfs_usn::run_elevated_copy_or_move(src, &dst, is_move)
+        if let Err(ref e) = res
+            && e.kind() == std::io::ErrorKind::PermissionDenied
+            && !cancel.load(Ordering::Relaxed)
+        {
+            let mut batch = vec![(src.clone(), dst.clone())];
+            let mut batch_overwrite = overwrite;
+            for rem_src in &sources[idx + 1..] {
+                let Some(rem_name) = rem_src.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if is_move && rem_src.parent() == Some(target_dir) {
+                    continue;
+                }
+                if let Some((rem_dst, rem_ow)) =
+                    resolve_transfer_dest(rem_src, target_dir, rem_name, policy)
+                {
+                    batch_overwrite |= rem_ow;
+                    batch.push((rem_src.clone(), rem_dst));
+                }
             }
-            other => other,
-        };
+            match crate::ntfs_usn::run_elevated_copy_or_move_batch(&batch, is_move, batch_overwrite)
+            {
+                Ok(()) => {
+                    count += batch.len();
+                    if let Ok(mut p) = progress.lock() {
+                        p.done_items = count;
+                    }
+                    ctx.request_repaint();
+                    break;
+                }
+                Err(elev_err) => {
+                    err_msg = Some(format!("Failed '{file_name}': {elev_err}"));
+                    break;
+                }
+            }
+        }
 
         if let Err(e) = res {
             err_msg = Some(if cancel.load(Ordering::Relaxed) {
@@ -539,8 +589,11 @@ fn handle_command(cmd: WorkerCommand) -> WorkerEvent {
                     Ok(entries)
                 }
                 Err(e) => Err(match lang {
-                    Lang::En => format!("Unable to open folder: {e}"),
                     Lang::Id => format!("Tidak dapat membuka folder: {e}"),
+                    Lang::Ja => format!("フォルダーを開けません: {e}"),
+                    Lang::Ko => format!("폴더를 열 수 없습니다: {e}"),
+                    Lang::Zh => format!("无法打开文件夹: {e}"),
+                    _ => format!("Unable to open folder: {e}"),
                 }),
             };
             WorkerEvent::DirScanned {
@@ -649,7 +702,15 @@ fn handle_command(cmd: WorkerCommand) -> WorkerEvent {
         }
         WorkerCommand::DeleteToTrash { paths, refresh_dir } => {
             let total = paths.len();
-            match move_to_trash(&paths) {
+            let res = move_to_trash(&paths).or_else(|err| {
+                if is_access_denied_text(&err) {
+                    crate::ntfs_usn::run_elevated_delete_to_trash(&paths)
+                        .map_err(|e| format!("{err} ({e})"))
+                } else {
+                    Err(err)
+                }
+            });
+            match res {
                 Ok(()) => WorkerEvent::OpCompleted {
                     message: format!("{total} item dipindahkan ke Recycle Bin"),
                     error: None,
@@ -666,24 +727,45 @@ fn handle_command(cmd: WorkerCommand) -> WorkerEvent {
             from,
             to,
             refresh_dir,
-        } => match fs::rename(&from, &to) {
-            Ok(()) => WorkerEvent::OpCompleted {
-                message: "Nama berhasil diubah".to_owned(),
-                error: None,
-                refresh_dir,
-            },
-            Err(e) => WorkerEvent::OpCompleted {
-                message: String::new(),
-                error: Some(format!("Gagal mengubah nama: {e}")),
-                refresh_dir,
-            },
-        },
+        } => {
+            let res = match fs::rename(&from, &to) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    crate::ntfs_usn::run_elevated_rename_batch(&[(from, to)])
+                }
+                other => other,
+            };
+            match res {
+                Ok(()) => WorkerEvent::OpCompleted {
+                    message: "Nama berhasil diubah".to_owned(),
+                    error: None,
+                    refresh_dir,
+                },
+                Err(e) => WorkerEvent::OpCompleted {
+                    message: String::new(),
+                    error: Some(format!("Gagal mengubah nama: {e}")),
+                    refresh_dir,
+                },
+            }
+        }
         WorkerCommand::BulkRename { pairs, refresh_dir } => {
             let mut count = 0usize;
+            let mut denied_pairs = Vec::new();
             for (from, to) in pairs {
-                if from != to && fs::rename(&from, &to).is_ok() {
-                    count += 1;
+                if from == to {
+                    continue;
                 }
+                match fs::rename(&from, &to) {
+                    Ok(()) => count += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        denied_pairs.push((from, to));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !denied_pairs.is_empty()
+                && crate::ntfs_usn::run_elevated_rename_batch(&denied_pairs).is_ok()
+            {
+                count += denied_pairs.len();
             }
             WorkerEvent::OpCompleted {
                 message: format!("{count} item renamed"),
@@ -693,9 +775,18 @@ fn handle_command(cmd: WorkerCommand) -> WorkerEvent {
         }
         WorkerCommand::CreateFolder { parent, name } => {
             let target = unique_destination(&parent, &name);
-            match fs::create_dir(&target) {
+            let res = match fs::create_dir(&target) {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    crate::ntfs_usn::run_elevated_create_dir(&target)
+                }
+                other => other,
+            };
+            match res {
                 Ok(()) => WorkerEvent::OpCompleted {
-                    message: format!("Folder '{}' dibuat", target.file_name().unwrap_or_default().to_string_lossy()),
+                    message: format!(
+                        "Folder '{}' dibuat",
+                        target.file_name().unwrap_or_default().to_string_lossy()
+                    ),
                     error: None,
                     refresh_dir: parent,
                 },
@@ -968,4 +1059,28 @@ fn load_preview_payload(path: &PathBuf, kind: FileKind) -> PreviewPayload {
     }
 
     PreviewPayload::None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_access_denied_messages_and_resolves_overwrite() {
+        assert!(is_access_denied_text("windows error: access denied to the source (0x80270021)"));
+        assert!(is_access_denied_text("Access is denied. (os error 5)"));
+        assert!(!is_access_denied_text("file not found"));
+
+        let tmp = std::env::temp_dir();
+        let existing = std::env::current_exe().unwrap();
+        let parent = existing.parent().unwrap();
+        let fname = existing.file_name().unwrap().to_str().unwrap();
+        let (dst, overwrite) =
+            resolve_transfer_dest(&existing, parent, fname, Some(ConflictPolicy::Overwrite)).unwrap();
+        assert_eq!(dst, existing);
+        assert!(overwrite);
+        let (dst2, ow2) = resolve_transfer_dest(&existing, &tmp, fname, None).unwrap();
+        assert_eq!(dst2.parent(), Some(tmp.as_path()));
+        assert!(!ow2);
+    }
 }

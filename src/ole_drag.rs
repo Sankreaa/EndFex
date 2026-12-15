@@ -15,6 +15,50 @@ pub fn start_external_file_drag(_paths: &[PathBuf]) -> bool {
     false
 }
 
+/// Copies `paths` onto the native Windows clipboard (`CF_HDROP`) so they can be pasted into
+/// File Explorer, Desktop, or other apps.
+#[cfg(windows)]
+pub fn set_clipboard_files(paths: &[PathBuf]) -> bool {
+    win_ole::set_clipboard_files(paths)
+}
+
+#[cfg(not(windows))]
+pub fn set_clipboard_files(_paths: &[PathBuf]) -> bool {
+    false
+}
+
+/// Returns `true` if the Windows clipboard currently holds files (`CF_HDROP`).
+#[cfg(windows)]
+pub fn has_clipboard_files() -> bool {
+    win_ole::has_clipboard_files()
+}
+
+#[cfg(not(windows))]
+pub fn has_clipboard_files() -> bool {
+    false
+}
+
+/// Reads file paths from the Windows clipboard (`CF_HDROP`), e.g. copied from File Explorer.
+#[cfg(windows)]
+pub fn get_clipboard_files() -> Vec<PathBuf> {
+    win_ole::get_clipboard_files()
+}
+
+#[cfg(not(windows))]
+pub fn get_clipboard_files() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+pub fn get_clipboard_sequence_number() -> u32 {
+    win_ole::get_clipboard_sequence_number()
+}
+
+#[cfg(not(windows))]
+pub fn get_clipboard_sequence_number() -> u32 {
+    0
+}
+
 #[cfg(windows)]
 mod win_ole {
     use std::ffi::c_void;
@@ -113,6 +157,22 @@ mod win_ole {
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
         fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, hmem: *mut c_void) -> *mut c_void;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetClipboardSequenceNumber() -> u32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
     }
 
     #[repr(C)]
@@ -428,5 +488,71 @@ mod win_ole {
             }
             res == DRAGDROP_S_DROP
         }
+    }
+
+    pub fn get_clipboard_sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    pub fn has_clipboard_files() -> bool {
+        unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) != 0 }
+    }
+
+    pub fn set_clipboard_files(paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let bytes = build_dropfiles_bytes(paths);
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len());
+            if hmem.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return false;
+            }
+            copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            GlobalUnlock(hmem);
+            if OpenClipboard(null_mut()) == 0 {
+                GlobalFree(hmem);
+                return false;
+            }
+            EmptyClipboard();
+            let ok = !SetClipboardData(CF_HDROP as u32, hmem).is_null();
+            CloseClipboard();
+            if !ok {
+                GlobalFree(hmem);
+            }
+            ok
+        }
+    }
+
+    pub fn get_clipboard_files() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP as u32) == 0 || OpenClipboard(null_mut()) == 0 {
+                return out;
+            }
+            let hdrop = GetClipboardData(CF_HDROP as u32);
+            if !hdrop.is_null() {
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, null_mut(), 0);
+                for idx in 0..count {
+                    let len = DragQueryFileW(hdrop, idx, null_mut(), 0);
+                    if len > 0 {
+                        let mut buf = vec![0u16; len as usize + 1];
+                        let copied = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), len + 1);
+                        if copied > 0 {
+                            out.push(PathBuf::from(String::from_utf16_lossy(
+                                &buf[..copied as usize],
+                            )));
+                        }
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+        out
     }
 }

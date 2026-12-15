@@ -35,16 +35,46 @@ impl TypeFilter {
 
     pub fn label(self, lang: Lang) -> &'static str {
         match (self, lang) {
-            (Self::All, Lang::En) => "All",
             (Self::All, Lang::Id) => "Semua",
-            (Self::Folders, Lang::En) => "Folders",
+            (Self::All, Lang::Ja) => "すべて",
+            (Self::All, Lang::Ko) => "모두",
+            (Self::All, Lang::Zh) => "全部",
+            (Self::All, Lang::Es) => "Todo",
+            (Self::All, Lang::Fr) => "Tout",
+            (Self::All, Lang::De) => "Alle",
+            (Self::All, _) => "All",
             (Self::Folders, Lang::Id) => "Folder",
-            (Self::Images, Lang::En) => "Images",
+            (Self::Folders, Lang::Ja) => "フォルダー",
+            (Self::Folders, Lang::Ko) => "폴더",
+            (Self::Folders, Lang::Zh) => "文件夹",
+            (Self::Folders, Lang::Es) => "Carpetas",
+            (Self::Folders, Lang::Fr) => "Dossiers",
+            (Self::Folders, Lang::De) => "Ordner",
+            (Self::Folders, _) => "Folders",
             (Self::Images, Lang::Id) => "Gambar",
-            (Self::Documents, Lang::En) => "Documents",
+            (Self::Images, Lang::Ja) => "画像",
+            (Self::Images, Lang::Ko) => "이미지",
+            (Self::Images, Lang::Zh) => "图像",
+            (Self::Images, Lang::Es) => "Imágenes",
+            (Self::Images, Lang::Fr) => "Images",
+            (Self::Images, Lang::De) => "Bilder",
+            (Self::Images, _) => "Images",
             (Self::Documents, Lang::Id) => "Dokumen",
-            (Self::Archives, Lang::En) => "Archives",
+            (Self::Documents, Lang::Ja) => "ドキュメント",
+            (Self::Documents, Lang::Ko) => "문서",
+            (Self::Documents, Lang::Zh) => "文档",
+            (Self::Documents, Lang::Es) => "Documentos",
+            (Self::Documents, Lang::Fr) => "Documents",
+            (Self::Documents, Lang::De) => "Dokumente",
+            (Self::Documents, _) => "Documents",
             (Self::Archives, Lang::Id) => "Arsip",
+            (Self::Archives, Lang::Ja) => "アーカイブ",
+            (Self::Archives, Lang::Ko) => "압축",
+            (Self::Archives, Lang::Zh) => "压缩包",
+            (Self::Archives, Lang::Es) => "Archivos",
+            (Self::Archives, Lang::Fr) => "Archives",
+            (Self::Archives, Lang::De) => "Archive",
+            (Self::Archives, _) => "Archives",
         }
     }
 }
@@ -86,6 +116,7 @@ pub enum CommandBarAction {
     OpenProjectCode,
     MinimizeToTray,
     OpenSettings,
+    RestartAsAdmin,
     CommandPalette,
 }
 
@@ -102,6 +133,7 @@ enum CmdIcon {
     View,
     Filter,
     More,
+    Gear,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,8 +161,14 @@ pub fn show_command_bar(
 
         // + New v (left-click opens Windows Explorer-style New menu)
         let new_lbl = match lang {
-            Lang::En => "New ▾",
             Lang::Id => "Baru ▾",
+            Lang::Ja => "新規 ▾",
+            Lang::Ko => "새로 만들기 ▾",
+            Lang::Zh => "新建 ▾",
+            Lang::Es => "Nuevo ▾",
+            Lang::Fr => "Nouveau ▾",
+            Lang::De => "Neu ▾",
+            _ => "New ▾",
         };
         cmd_menu_btn(ui, theme, Some(CmdIcon::PlusCircle), new_lbl, false, |ui| {
             ui.set_min_width(230.0);
@@ -189,8 +227,14 @@ pub fn show_command_bar(
 
         // Sort v
         let sort_lbl = match lang {
-            Lang::En => "Sort ▾",
             Lang::Id => "Urutkan ▾",
+            Lang::Ja => "並べ替え ▾",
+            Lang::Ko => "정렬 ▾",
+            Lang::Zh => "排序 ▾",
+            Lang::Es => "Ordenar ▾",
+            Lang::Fr => "Trier ▾",
+            Lang::De => "Sortieren ▾",
+            _ => "Sort ▾",
         };
         cmd_menu_btn(ui, theme, Some(CmdIcon::Sort), sort_lbl, false, |ui| {
             for (col, name) in [
@@ -208,8 +252,14 @@ pub fn show_command_bar(
             }
             ui.separator();
             let grp_lbl = match lang {
-                Lang::En => "Group by Date (Today/Yesterday)",
                 Lang::Id => "Kelompokkan Tanggal (Hari ini/Kemarin)",
+                Lang::Ja => "日付でグループ化",
+                Lang::Ko => "날짜별 그룹화",
+                Lang::Zh => "按日期分组",
+                Lang::Es => "Agrupar por fecha",
+                Lang::Fr => "Grouper par date",
+                Lang::De => "Nach Datum gruppieren",
+                _ => "Group by Date (Today/Yesterday)",
             };
             if ui.selectable_label(group_by_date, grp_lbl).clicked() {
                 action = Some(CommandBarAction::ToggleGroupByDate);
@@ -219,8 +269,14 @@ pub fn show_command_bar(
 
         // View v
         let view_lbl = match lang {
-            Lang::En => "View ▾",
             Lang::Id => "Tampilan ▾",
+            Lang::Ja => "表示 ▾",
+            Lang::Ko => "보기 ▾",
+            Lang::Zh => "视图 ▾",
+            Lang::Es => "Vista ▾",
+            Lang::Fr => "Affichage ▾",
+            Lang::De => "Ansicht ▾",
+            _ => "View ▾",
         };
         cmd_menu_btn(
             ui,
@@ -259,8 +315,14 @@ pub fn show_command_bar(
                 }
                 let det_mark = if preview_active { "✓  " } else { "    " };
                 let det_lbl = match lang {
-                    Lang::En => "Details Panel",
                     Lang::Id => "Panel Detail",
+                    Lang::Ja => "詳細パネル",
+                    Lang::Ko => "세부 정보 창",
+                    Lang::Zh => "详细信息窗格",
+                    Lang::Es => "Panel de detalles",
+                    Lang::Fr => "Volet de détails",
+                    Lang::De => "Detailbereich",
+                    _ => "Details Panel",
                 };
                 if ui.button(format!("{det_mark}{det_lbl}")).clicked() {
                     action = Some(CommandBarAction::TogglePreview);
@@ -271,8 +333,12 @@ pub fn show_command_bar(
 
         // Filter v
         let filter_lbl = match lang {
-            Lang::En => "Filter ▾",
-            Lang::Id => "Filter ▾",
+            Lang::Ja => "フィルター ▾",
+            Lang::Ko => "필터 ▾",
+            Lang::Zh => "筛选 ▾",
+            Lang::Es => "Filtro ▾",
+            Lang::Fr => "Filtre ▾",
+            _ => "Filter ▾",
         };
         cmd_menu_btn(
             ui,
@@ -381,13 +447,26 @@ pub fn show_command_bar(
                 action = Some(CommandBarAction::OpenSettings);
                 ui.close();
             }
+            if ui.button("Restart as Administrator").clicked() {
+                action = Some(CommandBarAction::RestartAsAdmin);
+                ui.close();
+            }
         });
 
-        // Right-aligned Details panel toggle + Project quick-launch button
+        // Right-aligned Settings gear + Details panel toggle + Project quick-launch button
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if cmd_icon_btn(ui, theme, CmdIcon::Gear, true, "Settings (Ctrl+,)").clicked() {
+                action = Some(CommandBarAction::OpenSettings);
+            }
             let det_lbl = match lang {
-                Lang::En => "Details",
                 Lang::Id => "Detail",
+                Lang::Ja => "詳細",
+                Lang::Ko => "세부",
+                Lang::Zh => "详情",
+                Lang::Es => "Detalles",
+                Lang::Fr => "Détails",
+                Lang::De => "Details",
+                _ => "Details",
             };
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(62.0, 26.0), Sense::click());
             if resp.hovered() {
@@ -645,6 +724,20 @@ fn draw_cmd_icon(
         CmdIcon::More => {
             for dx in [-0.55, 0.0, 0.55] {
                 painter.circle_filled(pos2(c.x + r * dx, c.y), 1.5, color);
+            }
+        }
+        CmdIcon::Gear => {
+            painter.circle_stroke(c, r * 0.42, stroke);
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin_a, cos_a) = ang.sin_cos();
+                painter.line_segment(
+                    [
+                        pos2(c.x + cos_a * r * 0.56, c.y + sin_a * r * 0.56),
+                        pos2(c.x + cos_a * r * 0.85, c.y + sin_a * r * 0.85),
+                    ],
+                    stroke,
+                );
             }
         }
     }
