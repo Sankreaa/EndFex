@@ -9,7 +9,10 @@ use crate::fs_ops::{
 };
 use crate::fs_worker::{FsWorker, PreviewPayload, WorkerCommand, WorkerEvent};
 use crate::i18n::Lang;
-use crate::shell_new::{NewTemplate, builtin_templates, create_from_template, discover_templates};
+use crate::shell_new::{
+    NewTemplate, builtin_templates, create_from_template, create_windows_shortcut,
+    discover_templates,
+};
 use crate::thumbnails::ThumbnailLoader;
 use crate::ui::commandbar::{CommandBarAction, TypeFilter, show_command_bar};
 use crate::ui::file_view::{FileViewAction, show_file_view};
@@ -62,6 +65,14 @@ enum ModalDialog {
     },
     NewCustomFile {
         name: String,
+    },
+    NewShortcut {
+        target: String,
+        name: String,
+    },
+    DownloadRules {
+        ext_input: String,
+        folder_input: String,
     },
     CommandPalette {
         query: String,
@@ -289,6 +300,7 @@ impl ExplorerApp {
             dirs::download_dir(),
             config.auto_sort_downloads,
             lang,
+            config.download_custom_rules.clone(),
         );
         let thumb_loader = ThumbnailLoader::spawn(cc.egui_ctx.clone());
 
@@ -1254,7 +1266,7 @@ impl ExplorerApp {
         }
 
         while let Some(ev) = self.downloads_sorter.try_recv() {
-            self.set_toast(self.lang.download_sorted_toast(&ev.file_name, ev.bucket));
+            self.set_toast(self.lang.download_sorted_toast(&ev.file_name, &ev.bucket));
             if let Some(dl_dir) = self.downloads_sorter.downloads_dir().cloned() {
                 self.invalidate_thumbnails_in(&dl_dir);
                 self.refresh_tabs_at(&dl_dir);
@@ -1638,6 +1650,120 @@ impl ExplorerApp {
                                 keep_open = false;
                             }
                         });
+                    });
+            }
+            ModalDialog::NewShortcut { target, name } => {
+                egui::Window::new(self.lang.new_shortcut_title())
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(360.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Target:");
+                            ui.add(
+                                egui::TextEdit::singleline(target)
+                                    .hint_text("C:\\path\\to\\app.exe")
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            ui.add(
+                                egui::TextEdit::singleline(name)
+                                    .desired_width(ui.available_width()),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        let valid = !target.trim().is_empty() && !name.trim().is_empty();
+                        ui.horizontal(|ui| {
+                            if (ui.button(self.lang.save()).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                && valid
+                            {
+                                let dir = self.pane().current_path.clone();
+                                match create_windows_shortcut(&dir, name, target) {
+                                    Ok(dest) => {
+                                        let created = dest
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| name.clone());
+                                        self.set_toast(self.lang.created_toast(&created));
+                                        let id = self.pane().id;
+                                        self.request_scan_by_id(id);
+                                    }
+                                    Err(e) => self.set_toast(format!("{e}")),
+                                }
+                                keep_open = false;
+                            }
+                            if ui.button(self.lang.cancel()).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            ModalDialog::DownloadRules {
+                ext_input,
+                folder_input,
+            } => {
+                egui::Window::new(self.lang.download_rules_menu())
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(360.0);
+                        let mut remove_ext = None;
+                        for (ext, folder) in &self.config.download_custom_rules {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(".{ext}  ->  {folder}"));
+                                if ui.small_button("×").clicked() {
+                                    remove_ext = Some(ext.clone());
+                                }
+                            });
+                        }
+                        if let Some(ext) = remove_ext {
+                            self.config.download_custom_rules.remove(&ext);
+                            self.config.save();
+                            self.downloads_sorter
+                                .set_custom_rules(self.config.download_custom_rules.clone());
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(ext_input)
+                                    .hint_text("ext (e.g. pdf)")
+                                    .desired_width(110.0),
+                            );
+                            ui.label("->");
+                            ui.add(
+                                egui::TextEdit::singleline(folder_input)
+                                    .hint_text("Subfolder (e.g. PDFs)")
+                                    .desired_width(160.0),
+                            );
+                            let clean_ext = ext_input.trim().trim_start_matches('.').to_ascii_lowercase();
+                            let clean_folder = folder_input.trim().trim_matches(['/', '\\']).to_owned();
+                            if ui.button("+").clicked()
+                                && !clean_ext.is_empty()
+                                && !clean_folder.is_empty()
+                            {
+                                self.config
+                                    .download_custom_rules
+                                    .insert(clean_ext, clean_folder);
+                                self.config.save();
+                                self.downloads_sorter
+                                    .set_custom_rules(self.config.download_custom_rules.clone());
+                                ext_input.clear();
+                                folder_input.clear();
+                            }
+                        });
+                        ui.add_space(8.0);
+                        if ui.button(self.lang.cancel()).clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            keep_open = false;
+                        }
                     });
             }
             ModalDialog::Checksums {
@@ -2844,6 +2970,12 @@ impl eframe::App for ExplorerApp {
                                 name: self.lang.default_new_folder().to_owned(),
                             });
                         }
+                        CommandBarAction::NewShortcut => {
+                            self.modal = Some(ModalDialog::NewShortcut {
+                                target: String::new(),
+                                name: "New Shortcut".to_owned(),
+                            });
+                        }
                         CommandBarAction::NewFromTemplate(idx) => {
                             if let Some(tmpl) = self.new_templates.get(idx).cloned() {
                                 let dir = self.pane().current_path.clone();
@@ -3092,11 +3224,21 @@ impl eframe::App for ExplorerApp {
                         }
                         SidebarAction::SortDownloadsNow => {
                             if let Some(dl_dir) = self.downloads_sorter.downloads_dir().cloned() {
-                                let moved = sort_directory_now(&dl_dir, self.lang);
+                                let moved = sort_directory_now(
+                                    &dl_dir,
+                                    self.lang,
+                                    &self.config.download_custom_rules,
+                                );
                                 self.set_toast(self.lang.downloads_sorted_count_toast(moved.len()));
                                 self.invalidate_thumbnails_in(&dl_dir);
                                 self.refresh_tabs_at(&dl_dir);
                             }
+                        }
+                        SidebarAction::EditDownloadRules => {
+                            self.modal = Some(ModalDialog::DownloadRules {
+                                ext_input: String::new(),
+                                folder_input: String::new(),
+                            });
                         }
                         SidebarAction::DropInto {
                             sources,

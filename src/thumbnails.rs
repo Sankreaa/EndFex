@@ -84,6 +84,7 @@ mod win_thumb {
     const S_OK: i32 = 0;
     const S_FALSE: i32 = 1;
     const SIIGBF_BIGGERSIZEOK: u32 = 0x01;
+    const SIIGBF_ICONONLY: u32 = 0x04;
     const SIIGBF_THUMBNAILONLY: u32 = 0x08;
     const BI_RGB: u32 = 0;
     const DIB_RGB_COLORS: u32 = 0;
@@ -271,7 +272,12 @@ mod win_thumb {
             cx: target_px as i32,
             cy: target_px as i32,
         };
-        let hr = unsafe {
+        let is_app_icon_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk"));
+
+        let mut hr = unsafe {
             let vtbl = *(factory.0 as *const *const IShellItemImageFactoryVtbl);
             ((*vtbl).get_image)(
                 factory.0,
@@ -280,6 +286,17 @@ mod win_thumb {
                 &mut hbm,
             )
         };
+        if (hr != S_OK || hbm.is_null()) && is_app_icon_ext {
+            hr = unsafe {
+                let vtbl = *(factory.0 as *const *const IShellItemImageFactoryVtbl);
+                ((*vtbl).get_image)(
+                    factory.0,
+                    size,
+                    SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+                    &mut hbm,
+                )
+            };
+        }
         if hr != S_OK || hbm.is_null() {
             return None;
         }

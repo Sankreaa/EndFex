@@ -51,6 +51,7 @@ impl TypeFilter {
 
 pub enum CommandBarAction {
     NewFolder,
+    NewShortcut,
     NewFromTemplate(usize),
     NewCustomFile,
     Cut,
@@ -125,6 +126,10 @@ pub fn show_command_bar(
             ui.set_min_width(230.0);
             if menu_icon_item(ui, theme, FileKind::Folder, lang.new_folder_ctx()).clicked() {
                 action = Some(CommandBarAction::NewFolder);
+                ui.close();
+            }
+            if menu_icon_item(ui, theme, FileKind::App, lang.new_shortcut_menu()).clicked() {
+                action = Some(CommandBarAction::NewShortcut);
                 ui.close();
             }
             ui.separator();

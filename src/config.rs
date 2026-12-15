@@ -30,6 +30,7 @@ pub struct AppConfig {
     pub show_hidden: bool,
     pub show_preview: bool,
     pub auto_sort_downloads: bool,
+    pub download_custom_rules: BTreeMap<String, String>,
     pub view_mode: ViewMode,
     pub custom_pins: Vec<PathBuf>,
     pub file_tags: BTreeMap<PathBuf, String>,
@@ -49,6 +50,7 @@ impl Default for AppConfig {
             show_hidden: false,
             show_preview: true,
             auto_sort_downloads: true,
+            download_custom_rules: BTreeMap::new(),
             view_mode: ViewMode::List,
             custom_pins: Vec::new(),
             file_tags: BTreeMap::new(),
@@ -98,7 +100,8 @@ impl AppConfig {
     pub fn resolved_lang(&self) -> Lang {
         match self.lang_override.as_deref() {
             Some("id") => Lang::Id,
-            _ => Lang::En,
+            Some("en") => Lang::En,
+            _ => Lang::detect_system(),
         }
     }
 

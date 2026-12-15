@@ -343,6 +343,27 @@ impl Lang {
         }
     }
 
+    pub fn new_shortcut_menu(self) -> &'static str {
+        match self {
+            Self::En => "Shortcut",
+            Self::Id => "Pintasan",
+        }
+    }
+
+    pub fn new_shortcut_title(self) -> &'static str {
+        match self {
+            Self::En => "Create Shortcut",
+            Self::Id => "Buat Pintasan",
+        }
+    }
+
+    pub fn download_rules_menu(self) -> &'static str {
+        match self {
+            Self::En => "Custom Sort Rules...",
+            Self::Id => "Aturan Saring Kustom...",
+        }
+    }
+
     pub fn save(self) -> &'static str {
         match self {
             Self::En => "Save",

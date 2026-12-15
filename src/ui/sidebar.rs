@@ -69,6 +69,7 @@ pub enum SidebarAction {
     FilterTag(String),
     ToggleAutoSortDownloads,
     SortDownloadsNow,
+    EditDownloadRules,
     DropInto {
         sources: Vec<PathBuf>,
         target_dir: PathBuf,
@@ -147,6 +148,10 @@ pub fn show_sidebar(
                             }
                             if ui.button(lang.sort_downloads_now()).clicked() {
                                 action = Some(SidebarAction::SortDownloadsNow);
+                                ui.close();
+                            }
+                            if ui.button(lang.download_rules_menu()).clicked() {
+                                action = Some(SidebarAction::EditDownloadRules);
                                 ui.close();
                             }
                         });

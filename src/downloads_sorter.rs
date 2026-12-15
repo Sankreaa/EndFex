@@ -2,17 +2,17 @@ use crate::fs_ops::{cleanup_bucket_for_path, unique_destination};
 use crate::i18n::Lang;
 use crossbeam_channel::{Receiver, unbounded};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct SortedDownloadEvent {
     pub file_name: String,
-    pub bucket: &'static str,
+    pub bucket: String,
 }
 
 const INCOMPLETE_EXTS: &[&str] = &[
@@ -64,13 +64,38 @@ fn is_file_unlocked_and_stable(path: &Path) -> bool {
     m1.len() == m2.len()
 }
 
-fn move_file_into_bucket(path: &Path, downloads_dir: &Path, lang: Lang) -> Option<SortedDownloadEvent> {
+fn resolve_bucket(
+    path: &Path,
+    lang: Lang,
+    custom_rules: &BTreeMap<String, String>,
+) -> Option<String> {
+    if !custom_rules.is_empty()
+        && let Some(ext) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        && let Some(folder) = custom_rules.get(&ext)
+    {
+        let clean = folder.trim().trim_matches(['/', '\\']);
+        if !clean.is_empty() {
+            return Some(clean.to_owned());
+        }
+    }
+    cleanup_bucket_for_path(path, lang).map(str::to_owned)
+}
+
+fn move_file_into_bucket(
+    path: &Path,
+    downloads_dir: &Path,
+    lang: Lang,
+    custom_rules: &BTreeMap<String, String>,
+) -> Option<SortedDownloadEvent> {
     if !path.is_file() || is_incomplete_download(path) {
         return None;
     }
     let file_name = path.file_name()?.to_str()?.to_owned();
-    let bucket = cleanup_bucket_for_path(path, lang)?;
-    let target_dir = downloads_dir.join(bucket);
+    let bucket = resolve_bucket(path, lang, custom_rules)?;
+    let target_dir = downloads_dir.join(&bucket);
     if fs::create_dir_all(&target_dir).is_err() {
         return None;
     }
@@ -85,14 +110,18 @@ fn move_file_into_bucket(path: &Path, downloads_dir: &Path, lang: Lang) -> Optio
 }
 
 /// Immediately sorts all completed top-level files currently inside `downloads_dir`.
-pub fn sort_directory_now(downloads_dir: &Path, lang: Lang) -> Vec<SortedDownloadEvent> {
+pub fn sort_directory_now(
+    downloads_dir: &Path,
+    lang: Lang,
+    custom_rules: &BTreeMap<String, String>,
+) -> Vec<SortedDownloadEvent> {
     let Ok(read) = fs::read_dir(downloads_dir) else {
         return Vec::new();
     };
     let mut events = Vec::new();
     for item in read.flatten() {
         let p = item.path();
-        if let Some(ev) = move_file_into_bucket(&p, downloads_dir, lang) {
+        if let Some(ev) = move_file_into_bucket(&p, downloads_dir, lang, custom_rules) {
             events.push(ev);
         }
     }
@@ -102,6 +131,7 @@ pub fn sort_directory_now(downloads_dir: &Path, lang: Lang) -> Vec<SortedDownloa
 pub struct DownloadsAutoSorter {
     enabled: Arc<AtomicBool>,
     lang_code: Arc<AtomicU8>,
+    custom_rules: Arc<RwLock<BTreeMap<String, String>>>,
     downloads_dir: Option<PathBuf>,
     event_rx: Receiver<SortedDownloadEvent>,
 }
@@ -112,14 +142,17 @@ impl DownloadsAutoSorter {
         downloads_dir: Option<PathBuf>,
         initial_enabled: bool,
         initial_lang: Lang,
+        initial_rules: BTreeMap<String, String>,
     ) -> Self {
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let lang_code = Arc::new(AtomicU8::new(lang_to_u8(initial_lang)));
+        let custom_rules = Arc::new(RwLock::new(initial_rules));
         let (event_tx, event_rx) = unbounded::<SortedDownloadEvent>();
 
         if let Some(dir) = downloads_dir.clone() {
             let enabled_bg = Arc::clone(&enabled);
             let lang_bg = Arc::clone(&lang_code);
+            let rules_bg = Arc::clone(&custom_rules);
 
             std::thread::spawn(move || {
                 let (fs_tx, fs_rx) = unbounded::<notify::Result<Event>>();
@@ -178,7 +211,8 @@ impl DownloadsAutoSorter {
                             }
                             continue;
                         }
-                        if let Some(sorted) = move_file_into_bucket(&path, &dir, lang) {
+                        let rules = rules_bg.read().map(|r| r.clone()).unwrap_or_default();
+                        if let Some(sorted) = move_file_into_bucket(&path, &dir, lang, &rules) {
                             let _ = event_tx.send(sorted);
                             ctx.request_repaint();
                         }
@@ -191,6 +225,7 @@ impl DownloadsAutoSorter {
         Self {
             enabled,
             lang_code,
+            custom_rules,
             downloads_dir,
             event_rx,
         }
@@ -202,6 +237,12 @@ impl DownloadsAutoSorter {
 
     pub fn set_lang(&self, lang: Lang) {
         self.lang_code.store(lang_to_u8(lang), Ordering::Relaxed);
+    }
+
+    pub fn set_custom_rules(&self, rules: BTreeMap<String, String>) {
+        if let Ok(mut guard) = self.custom_rules.write() {
+            *guard = rules;
+        }
     }
 
     pub fn downloads_dir(&self) -> Option<&PathBuf> {
@@ -254,13 +295,21 @@ mod tests {
         fs::write(dir.join("setup.exe"), b"exe").unwrap();
         fs::write(dir.join("downloading.crdownload"), b"tmp").unwrap();
 
-        let moved = sort_directory_now(&dir, Lang::En);
+        let moved = sort_directory_now(&dir, Lang::En, &BTreeMap::new());
         assert_eq!(moved.len(), 4);
         assert!(dir.join("Images").join("photo.png").is_file());
         assert!(dir.join("Documents").join("notes.pdf").is_file());
         assert!(dir.join("Archives").join("bundle.zip").is_file());
         assert!(dir.join("Installers").join("setup.exe").is_file());
         assert!(dir.join("downloading.crdownload").is_file());
+
+        // Custom extension rule overrides default bucket
+        let mut custom = BTreeMap::new();
+        custom.insert("pdf".to_owned(), "PDFs".to_owned());
+        fs::write(dir.join("invoice.pdf"), b"pdf").unwrap();
+        let custom_moved = sort_directory_now(&dir, Lang::En, &custom);
+        assert_eq!(custom_moved.len(), 1);
+        assert!(dir.join("PDFs").join("invoice.pdf").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

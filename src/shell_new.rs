@@ -135,6 +135,44 @@ pub fn create_from_template(
     Ok(dest)
 }
 
+/// Creates a Windows `.lnk` shortcut pointing to `target` inside `dir`.
+pub fn create_windows_shortcut(dir: &Path, name: &str, target: &str) -> io::Result<PathBuf> {
+    let trimmed_name = sanitize_filename(name);
+    let file_name = if trimmed_name.to_ascii_lowercase().ends_with(".lnk") {
+        trimmed_name
+    } else {
+        format!("{trimmed_name}.lnk")
+    };
+    let dest = unique_destination(dir, &file_name);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:ENDFEX_LNK_PATH); $s.TargetPath = $env:ENDFEX_LNK_TARGET; $s.Save()",
+            ])
+            .env("ENDFEX_LNK_PATH", &dest)
+            .env("ENDFEX_LNK_TARGET", target.trim())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other("Failed to create shortcut"));
+        }
+        Ok(dest)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        fs::write(&dest, &[])?;
+        Ok(dest)
+    }
+}
+
 fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
