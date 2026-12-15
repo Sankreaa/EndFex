@@ -80,6 +80,10 @@ enum ModalDialog {
         ext_input: String,
         folder_input: String,
     },
+    NewPinGroup {
+        path: PathBuf,
+        group: String,
+    },
     FolderDiff {
         left_label: String,
         right_label: String,
@@ -2065,6 +2069,42 @@ impl ExplorerApp {
                         }
                     });
             }
+            ModalDialog::NewPinGroup { path, group } => {
+                egui::Window::new("New Pinned Group")
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.set_min_width(300.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(group)
+                                .hint_text("e.g. Work, AE Plugins, Projects")
+                                .desired_width(ui.available_width()),
+                        );
+                        if !resp.has_focus() {
+                            resp.request_focus();
+                        }
+                        let valid = !group.trim().is_empty();
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if (ui.button(self.lang.save()).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                && valid
+                            {
+                                self.config
+                                    .pin_groups
+                                    .insert(path.clone(), group.trim().to_owned());
+                                self.config.save();
+                                keep_open = false;
+                            }
+                            if ui.button(self.lang.cancel()).clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
             ModalDialog::Checksums {
                 path,
                 hashes,
@@ -3773,6 +3813,8 @@ impl eframe::App for ExplorerApp {
                     self.lang,
                     &self.sidebar_data,
                     &self.config.custom_pins,
+                    &self.config.pin_groups,
+                    &self.config.collapsed_pin_groups,
                     &self.disks,
                     active_disk,
                     &cur_path,
@@ -3796,7 +3838,31 @@ impl eframe::App for ExplorerApp {
                         SidebarAction::Navigate(target) => self.navigate_to(target, true),
                         SidebarAction::Unpin(target) => {
                             self.config.custom_pins.retain(|x| x != &target);
+                            self.config.pin_groups.remove(&target);
                             self.config.save();
+                        }
+                        SidebarAction::TogglePinGroup(grp) => {
+                            if !self.config.collapsed_pin_groups.remove(&grp) {
+                                self.config.collapsed_pin_groups.insert(grp);
+                            }
+                            self.config.save();
+                        }
+                        SidebarAction::SetPinGroup(path, grp) => {
+                            match grp {
+                                Some(g) => {
+                                    self.config.pin_groups.insert(path, g);
+                                }
+                                None => {
+                                    self.config.pin_groups.remove(&path);
+                                }
+                            }
+                            self.config.save();
+                        }
+                        SidebarAction::PromptNewPinGroup(path) => {
+                            self.modal = Some(ModalDialog::NewPinGroup {
+                                path,
+                                group: String::new(),
+                            });
                         }
                         SidebarAction::FilterTag(key) => self.show_tagged_virtual_view(&key),
                         SidebarAction::ToggleAutoSortDownloads => {

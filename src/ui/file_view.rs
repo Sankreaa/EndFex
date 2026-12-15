@@ -217,6 +217,7 @@ pub fn show_file_view(
                 visible_indices,
                 selected_indices,
                 custom_pins,
+                file_tags,
                 folder_colors,
                 has_clipboard,
                 in_virtual_zip,
@@ -675,6 +676,7 @@ fn show_list_rows(
                     entries,
                     selected_indices,
                     custom_pins,
+                    file_tags,
                     has_clipboard,
                     in_virtual_zip,
                     internal_drag,
@@ -695,6 +697,7 @@ fn show_grid_rows(
     visible_indices: &[usize],
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
+    file_tags: &BTreeMap<PathBuf, String>,
     folder_colors: &BTreeMap<PathBuf, String>,
     has_clipboard: bool,
     in_virtual_zip: bool,
@@ -829,6 +832,7 @@ fn show_grid_rows(
                             entries,
                             selected_indices,
                             custom_pins,
+                            file_tags,
                             has_clipboard,
                             in_virtual_zip,
                             internal_drag,
@@ -991,6 +995,7 @@ fn handle_item_interaction(
     entries: &[FileEntry],
     selected_indices: &BTreeSet<usize>,
     custom_pins: &[PathBuf],
+    file_tags: &BTreeMap<PathBuf, String>,
     has_clipboard: bool,
     in_virtual_zip: bool,
     internal_drag: &mut Option<Vec<PathBuf>>,
@@ -1072,157 +1077,512 @@ fn handle_item_interaction(
             return;
         }
         let targets = collect_targets();
-        if ui.button(lang.open()).clicked() {
+        ui.set_min_width(276.0);
+        ui.set_max_width(276.0);
+        ui.spacing_mut().item_spacing.y = 3.0;
+
+        // 1. Header card: extension/folder badge + filename + metadata
+        ui.horizontal(|ui| {
+            let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+            ui.painter()
+                .rect_filled(badge_rect, CornerRadius::same(8), theme.bg_hover);
+            if entry.is_dir {
+                let ic = egui::Rect::from_center_size(badge_rect.center(), Vec2::splat(18.0));
+                draw_folder_outline(ui.painter(), ic, theme.folder_outline);
+            } else {
+                let ext_lbl = entry
+                    .path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| format!(".{}", e.to_ascii_lowercase()))
+                    .unwrap_or_else(|| "file".to_owned());
+                ui.painter().text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    ext_lbl,
+                    FontId::proportional(10.5),
+                    theme.accent,
+                );
+            }
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let title = if targets.len() > 1 {
+                    format!("{} items selected", targets.len())
+                } else {
+                    entry.name.clone()
+                };
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    title,
+                    FontId::proportional(13.0),
+                    theme.text_primary,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(214.0);
+                let g = ui.painter().layout_job(job);
+                let (t_rect, _) = ui.allocate_exact_size(Vec2::new(214.0, 17.0), Sense::hover());
+                ui.painter()
+                    .galley(pos2(t_rect.left(), t_rect.top()), g, theme.text_primary);
+                let sub = format!(
+                    "{} · {} · {}",
+                    entry.kind.label(lang),
+                    entry.size_label,
+                    entry.modified_label
+                );
+                ui.label(
+                    RichText::new(sub)
+                        .size(11.0)
+                        .color(theme.text_secondary),
+                );
+            });
+        });
+
+        ui.add_space(4.0);
+
+        // 2. Quick-action tile row: Copy, Cut, Paste, Rename
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let tile_w = 64.5;
+            if ctx_quick_tile(ui, theme, CtxIcon::Copy, "Copy", true, tile_w).clicked() {
+                *action = Some(FileViewAction::ContextCopy(targets.clone()));
+                ui.close();
+            }
+            if ctx_quick_tile(ui, theme, CtxIcon::Cut, "Cut", true, tile_w).clicked() {
+                *action = Some(FileViewAction::ContextCut(targets.clone()));
+                ui.close();
+            }
+            if ctx_quick_tile(ui, theme, CtxIcon::Paste, "Paste", has_clipboard, tile_w).clicked()
+                && has_clipboard
+            {
+                *action = Some(FileViewAction::ContextPaste);
+                ui.close();
+            }
+            let ren_lbl = if targets.len() > 1 { "Bulk" } else { "Rename" };
+            if ctx_quick_tile(ui, theme, CtxIcon::Rename, ren_lbl, true, tile_w).clicked() {
+                if targets.len() > 1 {
+                    *action = Some(FileViewAction::ContextBulkRename(targets.clone()));
+                } else {
+                    *action = Some(FileViewAction::ContextRename(
+                        entry.path.clone(),
+                        entry.name.clone(),
+                    ));
+                }
+                ui.close();
+            }
+        });
+
+        ui.add_space(2.0);
+
+        // 3. Primary actions
+        if ctx_menu_row(ui, theme, CtxIcon::Open, lang.open(), Some("Enter"), true, false, false).clicked() {
             *action = Some(FileViewAction::Open(entry.path.clone(), entry.is_dir));
             ui.close();
         }
-        if !entry.is_dir && ui.button(lang.open_with()).clicked() {
+        if entry.is_dir
+            && ctx_menu_row(ui, theme, CtxIcon::NewTab, lang.open_in_new_tab(), None, false, false, false)
+                .clicked()
+        {
+            *action = Some(FileViewAction::OpenInNewTab(entry.path.clone()));
+            ui.close();
+        }
+        if ctx_menu_row(ui, theme, CtxIcon::Terminal, lang.open_in_terminal(), None, false, false, false)
+            .clicked()
+        {
+            let dir = if entry.is_dir {
+                entry.path.clone()
+            } else {
+                entry.path.parent().unwrap_or(&entry.path).to_path_buf()
+            };
+            *action = Some(FileViewAction::ContextOpenTerminal(dir));
+            ui.close();
+        }
+        if !entry.is_dir
+            && ctx_menu_row(ui, theme, CtxIcon::OpenWith, lang.open_with(), None, false, false, true)
+                .clicked()
+        {
             *action = Some(FileViewAction::ContextOpenWith(entry.path.clone()));
             ui.close();
         }
-        if entry.is_dir {
-            if ui.button(lang.open_in_new_tab()).clicked() {
-                *action = Some(FileViewAction::OpenInNewTab(entry.path.clone()));
-                ui.close();
-            }
-            if ui.button(lang.open_in_terminal()).clicked() {
-                *action = Some(FileViewAction::ContextOpenTerminal(entry.path.clone()));
-                ui.close();
-            }
-            let pin_lbl = if is_pinned {
-                lang.unpin_from_sidebar()
-            } else {
-                lang.pin_to_sidebar()
-            };
-            if ui.button(pin_lbl).clicked() {
-                *action = Some(FileViewAction::ContextPinSidebar(
-                    entry.path.clone(),
-                    !is_pinned,
-                ));
-                ui.close();
-            }
-        }
+
         ui.separator();
-        if ui.button(lang.copy_ctx()).clicked() {
-            *action = Some(FileViewAction::ContextCopy(targets.clone()));
-            ui.close();
-        }
-        if ui.button(lang.cut_ctx()).clicked() {
-            *action = Some(FileViewAction::ContextCut(targets.clone()));
-            ui.close();
-        }
-        if ui
-            .add_enabled(has_clipboard, egui::Button::new(lang.paste_ctx()))
+
+        // 4. Inline Tags row with 4 colored circles
+        let active_tag = file_tags.get(&entry.path).map(String::as_str);
+        ui.horizontal(|ui| {
+            let row_w = ui.available_width();
+            let (t_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::hover());
+            let ic_rect = egui::Rect::from_center_size(pos2(t_rect.left() + 14.0, t_rect.center().y), Vec2::splat(14.0));
+            draw_ctx_icon(ui.painter(), ic_rect, CtxIcon::Tag, theme.text_secondary);
+            let g = ui.painter().layout_no_wrap(
+                lang.tags_section().to_owned(),
+                FontId::proportional(12.5),
+                theme.text_primary,
+            );
+            ui.painter().galley(
+                pos2(t_rect.left() + 30.0, t_rect.center().y - g.size().y * 0.5),
+                g,
+                theme.text_primary,
+            );
+            let keys = ["important", "work", "review", "done"];
+            for (i, key) in keys.iter().enumerate() {
+                let cx = t_rect.right() - 14.0 - (3 - i) as f32 * 24.0;
+                let dot_rect = egui::Rect::from_center_size(pos2(cx, t_rect.center().y), Vec2::splat(18.0));
+                let dot_resp = ui.interact(dot_rect, ui.scope_id().with(("tag_dot", key)), Sense::click());
+                let col = tag_color(key);
+                let is_active = active_tag == Some(*key);
+                if is_active || dot_resp.hovered() {
+                    ui.painter().circle_stroke(
+                        dot_rect.center(),
+                        9.0,
+                        Stroke::new(1.5, if is_active { theme.text_primary } else { theme.text_muted }),
+                    );
+                }
+                ui.painter().circle_filled(dot_rect.center(), 6.5, col);
+                if dot_resp.clicked() {
+                    let next = if is_active { None } else { Some((*key).to_owned()) };
+                    *action = Some(FileViewAction::ContextSetTag(targets.clone(), next));
+                    ui.close();
+                }
+            }
+        });
+
+        ui.separator();
+
+        // 5. Secondary actions
+        if ctx_menu_row(ui, theme, CtxIcon::Zip, lang.compress_zip(), None, false, false, false)
             .clicked()
         {
-            *action = Some(FileViewAction::ContextPaste);
-            ui.close();
-        }
-        ui.separator();
-        if targets.len() > 1 {
-            if ui.button(lang.bulk_rename_title()).clicked() {
-                *action = Some(FileViewAction::ContextBulkRename(targets.clone()));
-                ui.close();
-            }
-        } else if ui.button(lang.rename_ctx()).clicked() {
-            *action = Some(FileViewAction::ContextRename(
-                entry.path.clone(),
-                entry.name.clone(),
-            ));
-            ui.close();
-        }
-        if ui.button(lang.compress_zip()).clicked() {
             *action = Some(FileViewAction::ContextCompressZip(targets.clone()));
             ui.close();
         }
-        if is_archive && ui.button(lang.extract_here()).clicked() {
+        if is_archive
+            && ctx_menu_row(ui, theme, CtxIcon::Zip, lang.extract_here(), None, false, false, false)
+                .clicked()
+        {
             *action = Some(FileViewAction::ContextExtractZip(entry.path.clone()));
             ui.close();
         }
-        ui.separator();
-        if ui.button(lang.new_folder_ctx()).clicked() {
+        if ctx_menu_row(
+            ui,
+            theme,
+            CtxIcon::NewFolder,
+            lang.new_folder_ctx(),
+            Some("Ctrl+Shift+N"),
+            false,
+            false,
+            false,
+        )
+        .clicked()
+        {
             *action = Some(FileViewAction::ContextNewFolder);
             ui.close();
         }
-        if ui.button(lang.copy_path()).clicked() {
+        if ctx_menu_row(ui, theme, CtxIcon::Link, lang.copy_path(), None, false, false, false)
+            .clicked()
+        {
             *action = Some(FileViewAction::ContextCopyPath(entry.path.clone()));
             ui.close();
         }
-        if ui.button("Copy Name").clicked() {
-            *action = Some(FileViewAction::ContextCopyName(entry.name.clone()));
+        if ctx_menu_row(
+            ui,
+            theme,
+            CtxIcon::Info,
+            lang.properties_label(),
+            Some("Alt+Enter"),
+            false,
+            false,
+            false,
+        )
+        .clicked()
+        {
+            *action = Some(FileViewAction::ContextProperties(entry.path.clone()));
             ui.close();
         }
-        if entry.kind == crate::fs_ops::FileKind::Image {
-            ui.menu_button("Convert Image", |ui| {
-                for fmt in ["png", "jpg", "webp"] {
-                    if ui.button(fmt.to_uppercase()).clicked() {
-                        *action = Some(FileViewAction::ContextConvertImages(targets.clone(), fmt));
+
+        ui.menu_button("  •••   More", |ui| {
+            if ui.button("Copy Name").clicked() {
+                *action = Some(FileViewAction::ContextCopyName(entry.name.clone()));
+                ui.close();
+            }
+            if entry.kind == crate::fs_ops::FileKind::Image {
+                ui.menu_button("Convert Image", |ui| {
+                    for fmt in ["png", "jpg", "webp"] {
+                        if ui.button(fmt.to_uppercase()).clicked() {
+                            *action = Some(FileViewAction::ContextConvertImages(targets.clone(), fmt));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if entry.is_dir {
+                ui.menu_button("Folder Color", |ui| {
+                    for (key, lbl) in [
+                        ("blue", "Blue"),
+                        ("pink", "Pink"),
+                        ("teal", "Teal"),
+                        ("peach", "Peach"),
+                        ("lavender", "Lavender"),
+                    ] {
+                        if ui.button(lbl).clicked() {
+                            *action = Some(FileViewAction::ContextSetFolderColor(
+                                targets.clone(),
+                                Some(key.to_owned()),
+                            ));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Default").clicked() {
+                        *action = Some(FileViewAction::ContextSetFolderColor(targets.clone(), None));
                         ui.close();
                     }
-                }
-            });
-        }
-        if entry.is_dir {
-            ui.menu_button("Folder Color", |ui| {
-                for (key, lbl) in [
-                    ("blue", "Blue"),
-                    ("pink", "Pink"),
-                    ("teal", "Teal"),
-                    ("peach", "Peach"),
-                    ("lavender", "Lavender"),
-                ] {
-                    if ui.button(lbl).clicked() {
-                        *action = Some(FileViewAction::ContextSetFolderColor(
-                            targets.clone(),
-                            Some(key.to_owned()),
-                        ));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                if ui.button("Default").clicked() {
-                    *action = Some(FileViewAction::ContextSetFolderColor(targets.clone(), None));
-                    ui.close();
-                }
-            });
-        }
-        ui.menu_button(lang.tags_section(), |ui| {
-            for key in ["important", "work", "review", "done"] {
-                if ui.button(lang.tag_label(key)).clicked() {
-                    *action = Some(FileViewAction::ContextSetTag(
-                        targets.clone(),
-                        Some(key.to_owned()),
+                });
+                let pin_lbl = if is_pinned {
+                    lang.unpin_from_sidebar()
+                } else {
+                    lang.pin_to_sidebar()
+                };
+                if ui.button(pin_lbl).clicked() {
+                    *action = Some(FileViewAction::ContextPinSidebar(
+                        entry.path.clone(),
+                        !is_pinned,
                     ));
                     ui.close();
                 }
             }
-            ui.separator();
-            if ui.button(lang.clear_tag()).clicked() {
-                *action = Some(FileViewAction::ContextSetTag(targets.clone(), None));
+            if !entry.is_dir && ui.button("Checksums (MD5 / SHA256 / BLAKE3)").clicked() {
+                *action = Some(FileViewAction::ContextComputeHashes(entry.path.clone()));
+                ui.close();
+            }
+            if ui.button("Create Symlink / Hardlink").clicked() {
+                *action = Some(FileViewAction::ContextCreateLink(entry.path.clone()));
                 ui.close();
             }
         });
-        if ui.button(lang.properties_label()).clicked() {
-            *action = Some(FileViewAction::ContextProperties(entry.path.clone()));
-            ui.close();
-        }
-        if !entry.is_dir && ui.button("Checksums (MD5 / SHA256 / BLAKE3)").clicked() {
-            *action = Some(FileViewAction::ContextComputeHashes(entry.path.clone()));
-            ui.close();
-        }
-        if ui.button("Create Symlink / Hardlink").clicked() {
-            *action = Some(FileViewAction::ContextCreateLink(entry.path.clone()));
-            ui.close();
-        }
+
         ui.separator();
-        if ui
-            .button(RichText::new(lang.delete_ctx()).color(theme.danger))
-            .clicked()
+
+        // 6. Danger action
+        if ctx_menu_row(
+            ui,
+            theme,
+            CtxIcon::Trash,
+            "Move to Recycle Bin",
+            Some("Del"),
+            false,
+            true,
+            false,
+        )
+        .clicked()
         {
-            *action = Some(FileViewAction::ContextDelete(targets.clone()));
+            *action = Some(FileViewAction::ContextDelete(targets));
             ui.close();
         }
     });
+}
+
+#[derive(Clone, Copy)]
+enum CtxIcon {
+    Copy,
+    Cut,
+    Paste,
+    Rename,
+    Open,
+    NewTab,
+    Terminal,
+    OpenWith,
+    Tag,
+    Zip,
+    NewFolder,
+    Link,
+    Info,
+    Trash,
+}
+
+fn ctx_quick_tile(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    icon: CtxIcon,
+    label: &str,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 46.0), Sense::click());
+    let bg = if enabled && resp.hovered() {
+        theme.bg_hover
+    } else {
+        theme.bg_app.linear_multiply(0.7)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(0.8, theme.border),
+        StrokeKind::Inside,
+    );
+    let col = if enabled {
+        theme.text_primary
+    } else {
+        theme.text_muted.linear_multiply(0.55)
+    };
+    let ic_rect = egui::Rect::from_center_size(pos2(rect.center().x, rect.top() + 17.0), Vec2::splat(14.0));
+    draw_ctx_icon(ui.painter(), ic_rect, icon, col);
+    let g = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(11.0), col);
+    ui.painter().galley(
+        pos2(rect.center().x - g.size().x * 0.5, rect.bottom() - 17.0),
+        g,
+        col,
+    );
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ctx_menu_row(
+    ui: &mut egui::Ui,
+    theme: &AppTheme,
+    icon: CtxIcon,
+    label: &str,
+    shortcut: Option<&str>,
+    accent_bg: bool,
+    danger: bool,
+    chevron: bool,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), theme.bg_hover);
+    } else if accent_bg {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(7),
+            theme.accent.linear_multiply(0.16),
+        );
+    }
+    let col = if danger {
+        theme.danger
+    } else if accent_bg {
+        theme.text_primary
+    } else {
+        theme.text_primary
+    };
+    let ic_col = if danger {
+        theme.danger
+    } else if accent_bg {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+    let ic_rect = egui::Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(14.0));
+    draw_ctx_icon(ui.painter(), ic_rect, icon, ic_col);
+    let g = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.5), col);
+    ui.painter().galley(
+        pos2(rect.left() + 30.0, rect.center().y - g.size().y * 0.5),
+        g,
+        col,
+    );
+    if chevron {
+        let g_ch = ui
+            .painter()
+            .layout_no_wrap(">".to_owned(), FontId::proportional(12.0), theme.text_muted);
+        ui.painter().galley(
+            pos2(rect.right() - 14.0, rect.center().y - g_ch.size().y * 0.5),
+            g_ch,
+            theme.text_muted,
+        );
+    } else if let Some(sc) = shortcut {
+        let sg = ui
+            .painter()
+            .layout_no_wrap(sc.to_owned(), FontId::proportional(10.0), theme.text_muted);
+        let pill_w = sg.size().x + 12.0;
+        let pill_r = egui::Rect::from_center_size(
+            pos2(rect.right() - pill_w * 0.5 - 6.0, rect.center().y),
+            Vec2::new(pill_w, 18.0),
+        );
+        ui.painter()
+            .rect_filled(pill_r, CornerRadius::same(5), theme.bg_hover);
+        ui.painter().galley(
+            pos2(pill_r.center().x - sg.size().x * 0.5, pill_r.center().y - sg.size().y * 0.5),
+            sg,
+            theme.text_muted,
+        );
+    }
+    resp
+}
+
+fn draw_ctx_icon(painter: &egui::Painter, rect: egui::Rect, icon: CtxIcon, color: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.44;
+    let stroke = Stroke::new(1.25, color);
+    match icon {
+        CtxIcon::Copy => {
+            let b = egui::Rect::from_min_size(pos2(c.x - r * 0.7, c.y - r * 0.7), Vec2::splat(r * 1.05));
+            let f = egui::Rect::from_min_size(pos2(c.x - r * 0.2, c.y - r * 0.2), Vec2::splat(r * 1.05));
+            painter.rect_stroke(b, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.rect_stroke(f, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        }
+        CtxIcon::Cut => {
+            painter.circle_stroke(pos2(c.x - r * 0.45, c.y + r * 0.45), r * 0.26, stroke);
+            painter.circle_stroke(pos2(c.x + r * 0.45, c.y + r * 0.45), r * 0.26, stroke);
+            painter.line_segment([pos2(c.x - r * 0.25, c.y + r * 0.25), pos2(c.x + r * 0.5, c.y - r * 0.7)], stroke);
+            painter.line_segment([pos2(c.x + r * 0.25, c.y + r * 0.25), pos2(c.x - r * 0.5, c.y - r * 0.7)], stroke);
+        }
+        CtxIcon::Paste => {
+            let b = egui::Rect::from_center_size(pos2(c.x, c.y + r * 0.1), Vec2::new(r * 1.3, r * 1.5));
+            painter.rect_stroke(b, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        }
+        CtxIcon::Rename => {
+            painter.line_segment([pos2(c.x - r * 0.6, c.y + r * 0.6), pos2(c.x + r * 0.6, c.y - r * 0.6)], stroke);
+            painter.line_segment([pos2(c.x - r * 0.6, c.y + r * 0.75), pos2(c.x + r * 0.7, c.y + r * 0.75)], stroke);
+        }
+        CtxIcon::Open => {
+            let b = egui::Rect::from_center_size(c, Vec2::splat(r * 1.4));
+            painter.rect_stroke(b, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.line_segment([pos2(c.x, c.y), pos2(c.x + r * 0.75, c.y - r * 0.75)], stroke);
+        }
+        CtxIcon::NewTab => {
+            let b = egui::Rect::from_center_size(c, Vec2::new(r * 1.5, r * 1.2));
+            painter.rect_stroke(b, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.line_segment([pos2(c.x - r * 0.3, c.y), pos2(c.x + r * 0.3, c.y)], stroke);
+            painter.line_segment([pos2(c.x, c.y - r * 0.3), pos2(c.x, c.y + r * 0.3)], stroke);
+        }
+        CtxIcon::Terminal => {
+            painter.line_segment([pos2(c.x - r * 0.6, c.y - r * 0.4), pos2(c.x - r * 0.1, c.y)], stroke);
+            painter.line_segment([pos2(c.x - r * 0.1, c.y), pos2(c.x - r * 0.6, c.y + r * 0.4)], stroke);
+            painter.line_segment([pos2(c.x + r * 0.1, c.y + r * 0.4), pos2(c.x + r * 0.65, c.y + r * 0.4)], stroke);
+        }
+        CtxIcon::OpenWith => {
+            for (dx, dy) in [(-0.4, -0.4), (0.4, -0.4), (-0.4, 0.4), (0.4, 0.4)] {
+                let sq = egui::Rect::from_center_size(pos2(c.x + r * dx, c.y + r * dy), Vec2::splat(r * 0.5));
+                painter.rect_stroke(sq, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            }
+        }
+        CtxIcon::Tag => {
+            let pts = vec![
+                pos2(c.x - r * 0.7, c.y - r * 0.2),
+                pos2(c.x - r * 0.2, c.y - r * 0.7),
+                pos2(c.x + r * 0.7, c.y + r * 0.2),
+                pos2(c.x + r * 0.2, c.y + r * 0.7),
+                pos2(c.x - r * 0.7, c.y - r * 0.2),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+        }
+        CtxIcon::Zip | CtxIcon::NewFolder => {
+            let b = egui::Rect::from_center_size(c, Vec2::new(r * 1.5, r * 1.2));
+            painter.rect_stroke(b, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        }
+        CtxIcon::Link => {
+            painter.line_segment([pos2(c.x - r * 0.5, c.y + r * 0.5), pos2(c.x + r * 0.5, c.y - r * 0.5)], stroke);
+        }
+        CtxIcon::Info => {
+            painter.circle_stroke(c, r * 0.75, stroke);
+            painter.line_segment([pos2(c.x, c.y - r * 0.1), pos2(c.x, c.y + r * 0.4)], stroke);
+        }
+        CtxIcon::Trash => {
+            painter.line_segment([pos2(c.x - r * 0.7, c.y - r * 0.5), pos2(c.x + r * 0.7, c.y - r * 0.5)], stroke);
+            let b = egui::Rect::from_min_max(pos2(c.x - r * 0.5, c.y - r * 0.4), pos2(c.x + r * 0.5, c.y + r * 0.75));
+            painter.rect_stroke(b, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        }
+    }
 }
 
 fn col_divider(

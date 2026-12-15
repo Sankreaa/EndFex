@@ -364,6 +364,13 @@ impl Lang {
         }
     }
 
+    pub fn pinned_folders_section(self) -> &'static str {
+        match self {
+            Self::En => "Pinned Folders",
+            Self::Id => "Folder Tersemat",
+        }
+    }
+
     pub fn open_with(self) -> &'static str {
         match self {
             Self::En => "Open With...",
@@ -615,6 +622,7 @@ impl Lang {
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_tag(self) -> &'static str {
         match self {
             Self::En => "Clear Tag",

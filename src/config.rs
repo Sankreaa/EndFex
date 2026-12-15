@@ -2,7 +2,7 @@ use crate::fs_ops::SortState;
 use crate::i18n::Lang;
 use crate::ui::theme::{AccentColor, ThemeMode};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -34,6 +34,8 @@ pub struct AppConfig {
     pub download_custom_rules: BTreeMap<String, String>,
     pub view_mode: ViewMode,
     pub custom_pins: Vec<PathBuf>,
+    pub pin_groups: BTreeMap<PathBuf, String>,
+    pub collapsed_pin_groups: BTreeSet<String>,
     pub file_tags: BTreeMap<PathBuf, String>,
     pub saved_tabs: Vec<PathBuf>,
     pub saved_active_tab: usize,
@@ -61,6 +63,8 @@ impl Default for AppConfig {
             download_custom_rules: BTreeMap::new(),
             view_mode: ViewMode::List,
             custom_pins: Vec::new(),
+            pin_groups: BTreeMap::new(),
+            collapsed_pin_groups: BTreeSet::new(),
             file_tags: BTreeMap::new(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
