@@ -9,7 +9,7 @@
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows-0078D6.svg)](#%EF%B8%8F-build--run)
 
-[Preview](#-preview) • [Features](#-key-features) • [Themes & Settings](#-themes-customization--windows-integration) • [Operators](#-search--filter-operators) • [Shortcuts](#%EF%B8%8F-keyboard-shortcuts) • [Architecture](#-architecture) • [Build](#-build--run)
+[Features](#-key-features) • [Themes & Settings](#-themes-customization--windows-integration) • [Operators](#-search--filter-operators) • [Shortcuts](#%EF%B8%8F-keyboard-shortcuts) • [Architecture](#-architecture) • [Build](#-build--run)
 
 </div>
 
